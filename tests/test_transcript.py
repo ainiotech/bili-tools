@@ -1,0 +1,1159 @@
+"""转写链单测：全 mock，零网络请求、零付费调用。
+
+覆盖：
+- pipeline：CC / Gemini / 硅基 三条路径、兜底降级标记、质量门、批处理
+- cli：参数路由、成本闸门与免费档、降级必报、产物三件套、--check、退出码
+- parts：Gemini 防假成功校验与时间码解析、硅基垃圾稿质量门、纠错 fail-safe、
+  时间轴规范化的严格性
+- _deps：跨任务模块（M1/M2）候选名解析与报错
+
+跨任务模块（parser / config / bili_api / credit_farm / download / search）在
+并行任务合并前用 sys.modules 替身补位，合并后自动改用真身；真正发起网络或
+付费的组件（适配器 / 下载器 / 搜索 / 凭证池 / nav 探活）一律在用例内替换，
+确保任何时候跑本文件都不碰真实 B 站接口与真实 key。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import json
+import os
+import re
+import sys
+import types
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+# ---------------------------------------------------------------------------
+# 跨任务模块替身（仅当对应模块不存在时安装）
+# ---------------------------------------------------------------------------
+
+_BV_PATTERN = re.compile(r"(BV[0-9A-Za-z]{10})")
+_B23_PATTERN = re.compile(r"b23\.tv/", re.IGNORECASE)
+
+
+def _stub_parse_video_id(raw: str | None) -> str | None:
+    """与 bili_tools.parser.parse_video_id 同口径的最小实现。"""
+    if not raw:
+        return None
+    match = _BV_PATTERN.search(raw.strip())
+    return match.group(1) if match else None
+
+
+def _stub_is_b23_link(raw: str | None) -> bool:
+    return bool(raw and _B23_PATTERN.search(raw.strip()))
+
+
+def _stub_load_dotenv(path: Any) -> dict[str, str]:
+    return {}
+
+
+def _stub_get_config(key: str, env_dict: dict[str, str], default: str = "") -> str:
+    """与 bili_tools.config.get_config 同口径：os.environ 优先，其次 .env，最后默认。"""
+    return os.environ.get(key) or env_dict.get(key, "") or default
+
+
+def _install_stub_module(name: str, **attrs: Any) -> bool:
+    """模块不存在时把替身装进 sys.modules（含父包属性）；已存在则不覆盖。"""
+    try:
+        importlib.import_module(name)
+        return False
+    except ImportError:
+        pass
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    sys.modules[name] = module
+    parent_name, _, child = name.rpartition(".")
+    if parent_name:
+        parent = sys.modules.get(parent_name) or importlib.import_module(parent_name)
+        setattr(parent, child, module)
+    return True
+
+
+_install_stub_module(
+    "bili_tools.parser",
+    parse_video_id=_stub_parse_video_id,
+    is_b23_link=_stub_is_b23_link,
+)
+_install_stub_module(
+    "bili_tools.config",
+    load_dotenv=_stub_load_dotenv,
+    get_config=_stub_get_config,
+)
+
+from bili_tools.transcript import _deps, cli, pipeline  # noqa: E402
+from bili_tools.transcript.contracts import TranscriptResult  # noqa: E402
+from bili_tools.transcript.parts import asr_corrector, gemini_asr, siliconflow_asr  # noqa: E402
+from bili_tools.transcript.parts.timeline import normalize_timeline  # noqa: E402
+
+BV = "BV1xx411c7mD"
+BV2 = "BV1yy411c7mE"
+
+# 真实 key 值绝不进测试：一律用明显的假串
+FAKE_NEWAPI_KEY = "test-key-not-real"
+FAKE_SILICONFLOW_KEY = "test-sf-key-not-real"
+# 硅基兜底稿的假文本：长度要过质量门（时长未知时下限 100 字）
+FAKE_ASR_TEXT = "这是硅基识别的稿子，用来验证兜底路径。" * 10
+
+_ENV_KEYS = (
+    "NEWAPI_KEY",
+    "NEWAPI_BASE",
+    "GEMINI_ASR_MODEL",
+    "LLM_MODEL",
+    "SILICONFLOW_API_KEY",
+    "SILICONFLOW_API_KEY_SECONDARY",
+    "BILI_COOKIE",
+    "BILIBILI_COOKIE",
+    "BILI_TRANSCRIBE_FFMPEG",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """清掉本链路会读的环境变量，并让配置读取不看仓根 .env。"""
+    for key in _ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(cli, "_ENV_CACHE", {})
+
+
+# ---------------------------------------------------------------------------
+# 测试替身
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FakeSubtitleSegment:
+    start: float
+    end: float
+    text: str
+    aid: str = ""
+    cid: str = ""
+    subtitle_url: str = ""
+
+
+@dataclass
+class FakeDownloadResult:
+    success: bool
+    local_path: str = ""
+    error: str | None = None
+    duration: float | None = None
+
+
+def make_download_fn(
+    tmp_dir: Path,
+    *,
+    success: bool = True,
+    duration: float | None = 120.0,
+    error: str | None = None,
+):
+    """假下载器：把假音频落到输出目录，不碰网络。"""
+
+    async def _download(url: str, output_dir: Any, *, cookie: str = "") -> FakeDownloadResult:
+        if not success:
+            return FakeDownloadResult(success=False, error=error or "假下载失败")
+        audio_dir = Path(output_dir)
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        audio_path = audio_dir / f"{Path(url).name or 'audio'}.mp3"
+        audio_path.write_bytes(b"fake-audio-bytes")
+        return FakeDownloadResult(
+            success=True, local_path=str(audio_path), duration=duration
+        )
+
+    return _download
+
+
+class FakeAdapter:
+    """假适配器：字幕按 video_id 由回调决定；不发任何请求。"""
+
+    def __init__(self, subtitle_for: Any = None, *, cookie: str = "") -> None:
+        self._subtitle_for = subtitle_for
+        self.cookie = cookie
+        self.closed = False
+
+    async def get_subtitle(self, video_id: str) -> Any:
+        if self._subtitle_for is None:
+            return None
+        result = self._subtitle_for(video_id)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class FakeGeminiSegment:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass
+class FakeGeminiResult:
+    segments: list[FakeGeminiSegment]
+    text: str
+    status: str = "completed"
+    partial: bool = False
+    missing_ranges: list[dict[str, float]] = field(default_factory=list)
+    failed_chunks: int = 0
+    total_chunks: int = 0
+
+
+class FakeGeminiClient:
+    """假 Gemini 客户端：可返回结果或抛错；记录调用次数。"""
+
+    def __init__(self, result: Any = None, *, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.calls = 0
+        self.closed = False
+
+    async def transcribe(self, file_path: Any, *, duration_seconds: float | None = None) -> Any:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class FakeASRResult:
+    success: bool
+    text: str = ""
+    error: str | None = None
+
+
+class FakeASRClient:
+    """假硅基 ASR：返回固定文本或失败。"""
+
+    def __init__(self, result: Any = None, *, error: Exception | None = None) -> None:
+        self.result = result or FakeASRResult(success=True, text=FAKE_ASR_TEXT)
+        self.error = error
+        self.calls = 0
+        self.closed = False
+
+    async def transcribe(self, file_path: Any, **_: Any) -> Any:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _fake_llm(system_prompt: str, user_prompt: str) -> str:
+    return f"纠错稿：{user_prompt}"
+
+
+def _patch_cli_deps(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    subtitle_for: Any = None,
+    download_fn: Any = None,
+    farm_cookie: str = "",
+    keyword_videos: list[str] | None = None,
+) -> dict[str, Any]:
+    """把 CLI 里所有会碰外网的装配点换成替身，返回记录用 dict。"""
+    state: dict[str, Any] = {"adapters": []}
+
+    def _adapter_class(cookie: str = "") -> FakeAdapter:
+        adapter = FakeAdapter(subtitle_for, cookie=cookie)
+        state["adapters"].append(adapter)
+        return adapter
+
+    monkeypatch.setattr(cli, "load_adapter_class", lambda: _adapter_class)
+    monkeypatch.setattr(
+        cli, "load_download_factory", lambda: (lambda adapter: download_fn)
+    )
+    monkeypatch.setattr(
+        cli,
+        "load_acquire_farm_cookie",
+        lambda: (lambda credentials_file=None, state_file=None: farm_cookie),
+    )
+    if keyword_videos is not None:
+
+        class _SearchResult:
+            videos = [{"video_id": vid} for vid in keyword_videos]
+
+        async def _keyword_search(keyword: str, *, max_results: int, cookie: str) -> Any:
+            state["keyword"] = keyword
+            return _SearchResult()
+
+        monkeypatch.setattr(cli, "load_keyword_search", lambda: _keyword_search)
+    return state
+
+
+# ---------------------------------------------------------------------------
+# pipeline：CC 路径
+# ---------------------------------------------------------------------------
+
+
+def test_cc_path_collects_segments_and_marks_free(tmp_path: Path) -> None:
+    segments = [
+        FakeSubtitleSegment(0.0, 2.0, "第一句", aid="1", cid="2", subtitle_url="http://x/sub.json"),
+        FakeSubtitleSegment(2.0, 4.0, "第二句", aid="1", cid="2", subtitle_url="http://x/sub.json"),
+    ]
+    adapter = FakeAdapter(lambda vid: segments)
+    out = asyncio.run(
+        pipeline.transcribe_video(BV, adapter=adapter, channel=pipeline.CHANNEL_AUTO)
+    )
+
+    assert out.path == "cc"
+    assert out.result.status == "completed"
+    assert out.result.source == "cc_subtitle"
+    assert out.result.has_timeline is True
+    assert out.result.timeline_source == "cc"
+    assert out.result.raw_text == "第一句\n第二句"
+    assert len(out.result.segments) == 2
+    # 无 llm_callable：纠错稿=原稿，且标记 correction_skipped（降级必报依据）
+    assert out.correction_skipped is True
+    assert out.result.corrected_text == out.result.raw_text
+    # 字幕来源可回溯字段透传
+    assert (out.aid, out.cid, out.subtitle_url) == ("1", "2", "http://x/sub.json")
+
+
+def test_cc_path_accepts_dict_segments_and_runs_correction(tmp_path: Path) -> None:
+    subtitle = [
+        {"start": 0.0, "end": 1.5, "text": "原始一句"},
+        {"start": 1.5, "end": 3.0, "text": "原始二句"},
+    ]
+    adapter = FakeAdapter(lambda vid: subtitle)
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV, adapter=adapter, llm_callable=_fake_llm, channel=pipeline.CHANNEL_AUTO
+        )
+    )
+
+    assert out.path == "cc"
+    assert out.correction_skipped is False
+    assert out.result.corrected_text == "纠错稿：原始一句\n原始二句"
+
+
+def test_cc_path_invalid_timeline_keeps_text_without_timeline() -> None:
+    # 第二段起点早于第一段终点：normalize 整体拒绝，文本仍保留
+    segments = [
+        FakeSubtitleSegment(5.0, 9.0, "后一句"),
+        FakeSubtitleSegment(0.0, 3.0, "前一句"),
+    ]
+    adapter = FakeAdapter(lambda vid: segments)
+    out = asyncio.run(
+        pipeline.transcribe_video(BV, adapter=adapter, channel=pipeline.CHANNEL_CC)
+    )
+
+    assert out.path == "cc"
+    assert out.result.has_timeline is False
+    assert out.result.timeline_source == "none"
+    assert out.result.raw_text == "后一句\n前一句"
+
+
+def test_cc_channel_fails_when_no_subtitle() -> None:
+    adapter = FakeAdapter(None)
+    out = asyncio.run(
+        pipeline.transcribe_video(BV, adapter=adapter, channel=pipeline.CHANNEL_CC)
+    )
+
+    assert out.path == "failed"
+    assert out.result.status == "failed"
+    assert "指定通道 cc" in (out.result.error or "")
+    assert out.correction_skipped is True
+
+
+# ---------------------------------------------------------------------------
+# pipeline：Gemini（付费级）与硅基兜底
+# ---------------------------------------------------------------------------
+
+
+def test_auto_channel_gemini_success_has_gemini_timeline(tmp_path: Path) -> None:
+    gemini = FakeGeminiClient(
+        FakeGeminiResult(
+            segments=[FakeGeminiSegment(0.0, 2.0, "gemini 一句")],
+            text="gemini 一句",
+        )
+    )
+    download = make_download_fn(tmp_path)
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=download,
+            asr_client=FakeASRClient(),
+            gemini_client=gemini,
+            audio_output_dir=tmp_path,
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert gemini.calls == 1
+    assert out.path == "gemini"
+    assert out.result.source == "gemini"
+    assert out.result.timeline_source == "gemini"
+    assert out.result.has_timeline is True
+    assert out.result.raw_text == "gemini 一句"
+    assert out.download_seconds >= 0.0
+    assert out.audio_size_mb > 0.0
+    # 失败出口没被用到
+    assert out.degraded is False
+
+
+def test_auto_channel_gemini_empty_is_not_failure() -> None:
+    gemini = FakeGeminiClient(
+        FakeGeminiResult(segments=[], text="[00:00] （无可辨识语音）", status="empty")
+    )
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=make_download_fn(Path(".")),
+            asr_client=FakeASRClient(),
+            gemini_client=gemini,
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert out.path == "gemini_empty"
+    assert out.result.status == "completed"
+    assert out.result.raw_text == ""
+    assert out.result.has_timeline is False
+
+
+def test_auto_channel_gemini_failure_degrades_to_siliconflow() -> None:
+    gemini = FakeGeminiClient(error=RuntimeError("网关 500"))
+    asr = FakeASRClient(FakeASRResult(success=True, text=FAKE_ASR_TEXT))
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=make_download_fn(Path("."), duration=60.0),
+            asr_client=asr,
+            gemini_client=gemini,
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert asr.calls == 1
+    assert out.path == "siliconflow_degraded"
+    assert out.degraded is True
+    assert "Gemini 转写失败" in out.degraded_reason
+    assert out.result.has_timeline is False
+    assert out.result.raw_text == FAKE_ASR_TEXT
+    assert out.result.corrected_text == out.result.raw_text
+
+
+def test_auto_channel_without_gemini_client_marks_degraded() -> None:
+    """缺 NEWAPI_KEY（gemini_client=None）时降级要留痕，不许静默跳过。"""
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=make_download_fn(Path(".")),
+            asr_client=FakeASRClient(),
+            gemini_client=None,
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert out.path == "siliconflow_degraded"
+    assert out.degraded is True
+    assert "NEWAPI_KEY" in out.degraded_reason
+
+
+def test_explicit_siliconflow_channel_is_not_degradation() -> None:
+    gemini = FakeGeminiClient(FakeGeminiResult(segments=[], text="不该被调用"))
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=make_download_fn(Path(".")),
+            asr_client=FakeASRClient(FakeASRResult(success=True, text=FAKE_ASR_TEXT)),
+            gemini_client=gemini,
+            channel=pipeline.CHANNEL_SILICONFLOW,
+        )
+    )
+
+    assert gemini.calls == 0
+    assert out.path == "siliconflow"
+    assert out.degraded is False
+    assert out.degraded_reason == ""
+
+
+def test_asr_unconfigured_fails_with_clear_error() -> None:
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=None,
+            asr_client=None,
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert out.path == "failed"
+    assert "ASR 未配置" in (out.result.error or "")
+
+
+def test_download_failure_is_reported() -> None:
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=make_download_fn(Path("."), success=False, error="直链 412"),
+            asr_client=FakeASRClient(),
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert out.path == "failed"
+    assert "音频下载失败" in (out.result.error or "")
+    assert "直链 412" in (out.result.error or "")
+
+
+def test_garbage_transcript_is_rejected_by_quality_gate() -> None:
+    # 音乐符号占比高：质量门判垃圾稿，不记成功
+    out = asyncio.run(
+        pipeline.transcribe_video(
+            BV,
+            adapter=FakeAdapter(None),
+            download_audio_fn=make_download_fn(Path("."), duration=60.0),
+            asr_client=FakeASRClient(FakeASRResult(success=True, text="🎼🎵🎶" * 20)),
+            channel=pipeline.CHANNEL_SILICONFLOW,
+        )
+    )
+
+    assert out.path == "failed"
+    assert "垃圾稿" in (out.result.error or "")
+
+
+def test_unknown_channel_raises_value_error() -> None:
+    with pytest.raises(ValueError):
+        asyncio.run(
+            pipeline.transcribe_video(
+                BV, adapter=FakeAdapter(None), channel="autodl"
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# pipeline：批处理
+# ---------------------------------------------------------------------------
+
+
+def test_batch_preserves_order_and_isolates_failure(tmp_path: Path) -> None:
+    def subtitle_for(video_id: str) -> Any:
+        if video_id == BV2:
+            return [
+                FakeSubtitleSegment(0.0, 1.0, "二号"),
+                FakeSubtitleSegment(1.0, 2.0, "视频"),
+            ]
+        raise RuntimeError("接口炸了")
+
+    adapter = FakeAdapter(subtitle_for)
+    outputs = asyncio.run(
+        pipeline.transcribe_batch(
+            [BV, BV2],
+            adapter=adapter,
+            download_audio_fn=make_download_fn(tmp_path, success=False, error="没得下"),
+            concurrency=2,
+            channel=pipeline.CHANNEL_AUTO,
+        )
+    )
+
+    assert [o.video_id for o in outputs] == [BV, BV2]
+    assert outputs[0].path == "failed"          # 取字幕抛错 + 无下载 → 失败
+    assert outputs[1].path == "cc"              # 单条失败不阻断其余
+    assert outputs[1].result.raw_text == "二号\n视频"
+
+
+def test_batch_all_fail_returns_failed_outputs(tmp_path: Path) -> None:
+    outputs = asyncio.run(
+        pipeline.transcribe_batch(
+            [BV],
+            adapter=FakeAdapter(None),
+            download_audio_fn=None,
+            channel=pipeline.CHANNEL_CC,
+        )
+    )
+    assert len(outputs) == 1
+    assert outputs[0].result.status == "failed"
+
+
+# ---------------------------------------------------------------------------
+# parts：Gemini 解析与防假成功校验
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_parse_transcript_and_empty_clause() -> None:
+    segments = gemini_asr.parse_transcript("[00:01] 你好\n[00:03] 世界\n非时间码行")
+    assert [(s.start, s.text) for s in segments] == [(1.0, "你好"), (3.0, "世界")]
+    assert gemini_asr.is_empty_clause("[00:00] （无可辨识语音）") is True
+    assert gemini_asr.is_empty_clause("[00:01] 有语音") is False
+
+
+def test_gemini_fake_success_guard_blocks_text_only_tokens() -> None:
+    # 20 秒音频应至少有 ~250 prompt_tokens，只报 21 视为音频没进模型
+    with pytest.raises(gemini_asr.GeminiASRFakeSuccessError):
+        gemini_asr.GeminiASR._check_audio_included(21, 20)
+    # 实测正常值放行
+    gemini_asr.GeminiASR._check_audio_included(521, 20)
+
+
+def test_gemini_timeline_validation_repairs_or_rejects() -> None:
+    # 单句乱序：剔除坏句后仍单调 → 局部修复通过，不整单判失败
+    gemini_asr.validate_segments(
+        [
+            gemini_asr.Segment(start=5.0, text="后"),
+            gemini_asr.Segment(start=1.0, text="前"),
+        ]
+    )
+    # 解析不到任何句：硬失败
+    with pytest.raises(gemini_asr.GeminiASRError):
+        gemini_asr.validate_segments([])
+
+
+# ---------------------------------------------------------------------------
+# parts：硅基质检、纠错 fail-safe、时间轴规范化
+# ---------------------------------------------------------------------------
+
+
+def test_siliconflow_quality_gate_cases() -> None:
+    ok, reason = siliconflow_asr.evaluate_transcript_quality("正常口播文本" * 30, 60.0)
+    assert ok is True and reason == "ok"
+    ok, reason = siliconflow_asr.evaluate_transcript_quality("", 60.0)
+    assert ok is False and reason == "空文本"
+    ok, reason = siliconflow_asr.evaluate_transcript_quality("短", 600.0)
+    assert ok is False and "语速" in reason
+    assert siliconflow_asr.SiliconflowASR(api_key="fake") is not None
+
+
+def test_corrector_falls_back_to_raw_on_llm_error() -> None:
+    async def _boom(system_prompt: str, user_prompt: str) -> str:
+        raise RuntimeError("LLM 挂了")
+
+    result = asyncio.run(asr_corrector.correct("原始稿", _boom))
+    assert result.corrected_text == "原始稿"
+    assert result.error is not None
+
+
+def test_timeline_normalize_rules() -> None:
+    assert normalize_timeline([{"start": 0, "end": 1, "text": " ok "}])[0].text == "ok"
+    # 空文本、逆序、end<=start 一律整体拒绝
+    assert normalize_timeline([{"start": 0, "end": 1, "text": " "}]) == []
+    assert normalize_timeline([{"start": 3, "end": 4, "text": "a"}, {"start": 1, "end": 2, "text": "b"}]) == []
+    assert normalize_timeline("not-a-list") == []
+
+
+def test_transcript_result_to_dict_shape() -> None:
+    payload = TranscriptResult(raw_text="x", corrected_text="y").to_dict()
+    for key in ("raw_text", "corrected_text", "segments", "status", "has_timeline"):
+        assert key in payload
+
+
+# ---------------------------------------------------------------------------
+# _deps：跨任务模块解析
+# ---------------------------------------------------------------------------
+
+
+def test_deps_resolves_parser_from_stub_or_real() -> None:
+    parse = _deps.load_video_id_parser()
+    assert parse(f"https://www.bilibili.com/video/{BV}?p=2") == BV
+    assert _deps.load_b23_matcher()("https://b23.tv/abcdefg") is True
+
+
+def test_deps_reports_missing_module_with_candidates() -> None:
+    with pytest.raises(ImportError) as excinfo:
+        _deps.load_attr((("bili_tools.__nope__", "nothing"),), "不存在的东西")
+    message = str(excinfo.value)
+    assert "不存在的东西未就绪" in message
+    assert "bili_tools.__nope__.nothing" in message
+
+
+def test_deps_adapter_name_falls_back_to_second_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = types.ModuleType("bili_tools.bili_api")
+    module.BilibiliAdapter = FakeAdapter  # 只有回退候选名
+    monkeypatch.setitem(sys.modules, "bili_tools.bili_api", module)
+    assert _deps.load_adapter_class() is FakeAdapter
+
+
+# ---------------------------------------------------------------------------
+# CLI：参数与凭证
+# ---------------------------------------------------------------------------
+
+
+def _args(**kwargs: Any) -> Any:
+    """构造 argparse.Namespace 替身（只带本链路会读的属性）。"""
+    base = dict(
+        video=None,
+        batch=None,
+        keyword=None,
+        max_results=10,
+        out="out",
+        cookie_file=None,
+        channel="auto",
+        concurrency=2,
+        free_only=False,
+        check=False,
+        verbose=False,
+    )
+    base.update(kwargs)
+    return argparse.Namespace(**base)
+
+
+def test_select_mode_requires_exactly_one_target() -> None:
+    assert cli.select_mode(_args(check=True)) == "check"
+    assert cli.select_mode(_args(video=BV)) == "single"
+    assert cli.select_mode(_args(batch="list.txt")) == "batch"
+    assert cli.select_mode(_args(keyword="词")) == "keyword"
+    with pytest.raises(ValueError):
+        cli.select_mode(_args())
+    with pytest.raises(ValueError):
+        cli.select_mode(_args(video=BV, keyword="词"))
+
+
+def test_channel_selection_and_free_only_conflict() -> None:
+    assert cli._channel_of(_args(channel="auto")) == "auto"
+    assert cli._channel_of(_args(channel="siliconflow")) == "siliconflow"
+    # --free-only 强制 CC，且与付费通道冲突时参数错误
+    assert cli._channel_of(_args(channel="auto", free_only=True)) == "cc"
+    assert cli._channel_of(_args(channel="cc", free_only=True)) == "cc"
+    with pytest.raises(ValueError):
+        cli._channel_of(_args(channel="siliconflow", free_only=True))
+
+
+def test_cli_has_no_autodl_channel() -> None:
+    """GPU 烧钱档不移植：--channel 里不许再有 autodl。"""
+    parser = cli.build_parser()
+    channel_choices = [a.choices for a in parser._actions if a.dest == "channel"][0]
+    assert channel_choices == ["auto", "cc", "siliconflow"]
+    with pytest.raises(SystemExit):
+        parser.parse_args([BV, "--channel", "autodl"])
+
+
+def test_parse_video_inputs_rejects_b23_and_dedupes() -> None:
+    videos, rejected = cli.parse_video_inputs(
+        [
+            "",
+            "# 注释",
+            f"https://www.bilibili.com/video/{BV}?p=2",
+            BV,
+            "https://b23.tv/abcd123",
+            "不是视频号",
+            BV2,
+        ]
+    )
+    assert videos == [BV, BV2]
+    assert any("b23 短链不支持" in item for item in rejected)
+    assert any("无法识别" in item for item in rejected)
+
+
+def test_read_batch_file_missing(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        cli.read_batch_file(tmp_path / "nope.txt")
+
+
+def test_resolve_cookie_prefers_farm_then_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        cli, "load_acquire_farm_cookie", lambda: (lambda credentials_file=None, state_file=None: "池里的号")
+    )
+    monkeypatch.setenv("BILI_COOKIE", "环境变量里的号")
+    assert cli.resolve_cookie() == ("池里的号", "farm")
+    assert cli.resolve_cookie("some-file.json") == ("池里的号", "farm(cookie-file)")
+
+
+def test_resolve_cookie_falls_back_to_env_then_anonymous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _boom(credentials_file: Any = None, state_file: Any = None) -> str:
+        raise RuntimeError("池坏了")
+
+    monkeypatch.setattr(cli, "load_acquire_farm_cookie", lambda: _boom)
+    monkeypatch.delenv("BILI_COOKIE", raising=False)
+    monkeypatch.setenv("BILIBILI_COOKIE", "备用环境变量号")
+    assert cli.resolve_cookie() == ("备用环境变量号", "env")
+
+    monkeypatch.delenv("BILIBILI_COOKIE", raising=False)
+    assert cli.resolve_cookie() == ("", "none")
+
+
+# ---------------------------------------------------------------------------
+# CLI：装配（成本闸门）
+# ---------------------------------------------------------------------------
+
+
+def test_free_only_assembles_no_paid_exit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    monkeypatch.setenv("SILICONFLOW_API_KEY", FAKE_SILICONFLOW_KEY)
+    _patch_cli_deps(monkeypatch)
+
+    components = asyncio.run(cli.build_components("", free_only=True))
+    try:
+        assert components["gemini_client"] is None
+        assert components["asr_client"] is None
+        assert components["llm_callable"] is None
+        assert components["download_audio_fn"] is None
+    finally:
+        import shutil
+
+        shutil.rmtree(components["audio_output_dir"], ignore_errors=True)
+
+
+def test_paid_exits_assembled_when_keys_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    _patch_cli_deps(monkeypatch)
+
+    components = asyncio.run(cli.build_components("", free_only=False))
+    try:
+        assert isinstance(components["gemini_client"], gemini_asr.GeminiASR)
+        assert components["llm_callable"] is not None
+        # 没配 SILICONFLOW_API_KEY：兜底级如实缺席（不假装可用）
+        assert components["asr_client"] is None
+    finally:
+        asyncio.run(cli._close_components(components))
+        import shutil
+
+        shutil.rmtree(components["audio_output_dir"], ignore_errors=True)
+
+
+def test_check_levels_reports_missing_keys() -> None:
+    levels = cli.check_levels()
+    assert levels["cc"]["available"] is True and levels["cc"]["paid"] is False
+    assert levels["gemini"]["available"] is False
+    assert levels["siliconflow"]["available"] is False
+    assert levels["llm_correction"]["available"] is False
+    assert "autodl" not in levels
+
+
+# ---------------------------------------------------------------------------
+# CLI：产物与汇总
+# ---------------------------------------------------------------------------
+
+
+def test_write_artifacts_writes_three_files(tmp_path: Path) -> None:
+    result = {
+        "video_id": BV,
+        "raw_text": "原稿内容",
+        "corrected_text": "原稿内容",
+        "status": "completed",
+        "path": "cc",
+        "source": "cc_subtitle",
+        "has_timeline": True,
+        "timeline_source": "cc",
+        "segments": [{"start": 0.0, "end": 1.0, "text": "原稿内容", "aid": "", "cid": "", "subtitle_url": ""}],
+        "correction_skipped": True,
+        "degraded": False,
+        "degraded_reason": "",
+    }
+    written = cli.write_artifacts(tmp_path, [result])
+
+    paths = {p.name for p in written[BV]}
+    assert paths == {f"{BV}_raw.txt", f"{BV}_corrected.txt", f"{BV}.segments.json"}
+    assert (tmp_path / f"{BV}_raw.txt").read_text(encoding="utf-8") == "原稿内容"
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["video_id"] == BV
+    assert doc["segments"][0]["text"] == "原稿内容"
+    # 降级/成本可识别字段：纠错稿=原稿这件事不用比对文本就能看出来
+    assert doc["correction_skipped"] is True
+    assert doc["corrected_equals_raw"] is True
+    assert doc["paid"] == []
+
+
+def test_write_artifacts_falls_back_to_raw_when_corrected_missing(tmp_path: Path) -> None:
+    cli.write_artifacts(tmp_path, [{"video_id": BV, "raw_text": "只有原稿"}])
+    assert (tmp_path / f"{BV}_corrected.txt").read_text(encoding="utf-8") == "只有原稿"
+
+
+def test_paid_flag_and_marks() -> None:
+    assert cli._paid_flag({"path": "cc"}) == "否"
+    # _paid_flag 返回标记本体；「是（…）」外壳由汇总行加
+    assert cli._paid_flag({"path": "gemini"}) == "转写通道=gemini"
+    assert cli._paid_flag({"path": "gemini_empty"}) == "转写通道=gemini_empty"
+    assert cli._paid_flag({"path": "siliconflow_degraded"}) == "转写通道=siliconflow_degraded"
+    # 走了 LLM 纠错也算付费
+    assert cli._paid_flag(
+        {"path": "cc", "corrected_text": "x", "correction_skipped": False}
+    ) == "LLM纠错"
+    assert cli._paid_marks({"path": "cc", "corrected_text": "x", "correction_skipped": True}) == []
+
+
+def test_degradation_notes_report_skipped_correction() -> None:
+    result = {
+        "path": "cc",
+        "status": "completed",
+        "raw_text": "原稿",
+        "correction_skipped": True,
+        "degraded": True,
+        "degraded_reason": "Gemini 转写未装配（缺 NEWAPI_KEY 或装配失败）",
+    }
+    notes = cli._degradation_notes(result, free_only=False)
+    assert len(notes) == 2
+    assert any("NEWAPI_KEY" in note for note in notes)
+    assert any("LLM 纠错未跑" in note for note in notes)
+    # 免费档：纠错跳过属预期，只保留其它降级说明
+    assert cli._degradation_notes(result, free_only=True) == [notes[0]]
+    # 失败条目不再重复报纠错跳过
+    failed = dict(result, status="failed", degraded=False, degraded_reason="")
+    assert cli._degradation_notes(failed, free_only=False) == []
+
+
+def test_print_summary_returns_nonzero_when_any_failed(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    results = [
+        {
+            "video_id": BV,
+            "status": "completed",
+            "path": "cc",
+            "raw_text": "原稿",
+            "correction_skipped": True,
+        },
+        {
+            "video_id": BV2,
+            "status": "failed",
+            "path": "failed",
+            "error": "无 CC 字幕且 ASR 未配置",
+            "correction_skipped": True,
+        },
+    ]
+    code = cli._print_summary(results, {BV: [Path("a.txt")]}, free_only=False)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "=== 完成：1/2 成功 ===" in out
+    assert f"[1/2] {BV}｜状态=completed｜通道=cc｜付费=否" in out
+    assert "错误：无 CC 字幕且 ASR 未配置" in out
+    assert "LLM 纠错未跑" in out
+    assert "产物：a.txt" in out
+
+
+# ---------------------------------------------------------------------------
+# CLI：端到端（全替身，零网络）
+# ---------------------------------------------------------------------------
+
+
+def test_main_single_video_free_only_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    subtitle = [
+        FakeSubtitleSegment(0.0, 2.0, "一句话"),
+        FakeSubtitleSegment(2.0, 4.0, "两句话"),
+    ]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle, farm_cookie="")
+
+    code = cli.main(
+        [BV, "--free-only", "--out", str(tmp_path), "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"[1/1] {BV}｜状态=completed｜通道=cc｜付费=否" in out
+    assert "--free-only 只走 CC 字幕" in out
+    # 免费档不该出现成本提示
+    assert "成本提示" not in out
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["has_timeline"] is True and doc["timeline_source"] == "cc"
+    assert doc["paid"] == []
+    assert doc["corrected_equals_raw"] is True
+
+
+def test_main_auto_channel_without_keys_fails_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """无 CC、无 key：如实失败 + 成本提示在花钱之前出现，不假装成功。"""
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: None)
+
+    code = cli.main([BV, "--out", str(tmp_path)])
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "成本提示" in out
+    assert out.index("成本提示") < out.index("=== 完成")
+    assert f"｜付费=否" in out
+    assert "错误：无 CC 字幕且 ASR 未配置" in out
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["status"] == "failed"
+
+
+def test_main_batch_file_and_bad_lines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    list_file = tmp_path / "list.txt"
+    list_file.write_text(
+        f"# 清单\nhttps://b23.tv/xyz\n{BV}\n不是BV号\n", encoding="utf-8"
+    )
+    subtitle = [FakeSubtitleSegment(0.0, 1.0, "稿子")]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    out_dir = tmp_path / "out"
+    code = cli.main(["--batch", str(list_file), "--free-only", "--out", str(out_dir)])
+    assert code == 0
+    assert (out_dir / f"{BV}.segments.json").is_file()
+
+
+def test_main_keyword_mode_uses_search_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = _patch_cli_deps(
+        monkeypatch,
+        subtitle_for=lambda vid: [FakeSubtitleSegment(0.0, 1.0, "关键词稿")],
+        keyword_videos=[BV, BV2],
+    )
+    code = cli.main(
+        ["--keyword", "北欧风 装修", "--max-results", "2", "--free-only",
+         "--out", str(tmp_path)]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert state["keyword"] == "北欧风 装修"
+    assert f"待转写 2 条：{BV}、{BV2}" in out
+    assert (tmp_path / f"{BV2}.segments.json").is_file()
+
+
+def test_main_keyword_mode_without_results_exits_1(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: None, keyword_videos=[])
+    code = cli.main(["--keyword", "没有结果的词", "--out", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "关键词搜索无结果" in out
+
+
+def test_main_rejects_b23_link(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_cli_deps(monkeypatch)
+    code = cli.main(["https://b23.tv/abcd123", "--out", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "b23 短链不支持" in out
+
+
+def test_main_returns_2_on_argument_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _patch_cli_deps(monkeypatch)
+    assert cli.main([]) == 2                                    # 没给目标
+    assert cli.main([BV, "--free-only", "--channel", "siliconflow"]) == 2  # 冲突
+
+
+def test_main_returns_3_when_dependency_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """仓内模块/三方依赖没装好：给人话提示，不吐 traceback。"""
+
+    def _boom() -> Any:
+        raise ImportError("B 站适配器未就绪：bili_tools.bili_api: No module named 'aiohttp'")
+
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: None)
+    monkeypatch.setattr(cli, "load_adapter_class", _boom)
+
+    code = cli.main([BV, "--out", str(tmp_path)])
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "环境缺依赖" in captured.err
+    assert "pip install -e ." in captured.err
+
+
+# ---------------------------------------------------------------------------
+# CLI：--check（只读免费接口）
+# ---------------------------------------------------------------------------
+
+
+class _FakeCredential:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.kind = "cookie"
+        self.value = "SESSDATA=fake-cookie-value"
+
+
+class _FakeFarm:
+    from_file_calls: list[Any] = []
+
+    def __init__(self) -> None:
+        self.credentials = {"cred-1": _FakeCredential("cookie1")}
+
+    @classmethod
+    def from_file(cls, path: Any, state_file: Any = None) -> "_FakeFarm":
+        cls.from_file_calls.append((path, state_file))
+        return cls()
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "count": 1,
+            "available": 1,
+            "credentials": [
+                {"credential_id": "cred-1", "name": "cookie1", "kind": "cookie", "status": "ready"}
+            ],
+        }
+
+    def get(self, credential_id: str) -> Any:
+        return self.credentials.get(credential_id)
+
+
+def test_check_reports_levels_without_paid_calls(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "load_credential_farm", lambda: _FakeFarm)
+
+    async def _probe(cookie: str, *, timeout: float = 10.0) -> dict[str, Any]:
+        assert cookie == "SESSDATA=fake-cookie-value"   # 只在校验里用，不打印
+        return {"ok": True, "uname": "测试账号"}
+
+    monkeypatch.setattr(cli, "_probe_cookie", _probe)
+
+    args = _args(check=True, cookie_file=None)
+    code = asyncio.run(cli.check_credentials(args))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "=== B站逐字稿自检 ===" in out
+    assert "凭证池号数：1（可用 1）" in out
+    assert "在线校验=通过" in out
+    assert "转写级可用性：" in out
+    assert "- gemini（付费）：不可用" in out
+    assert "- cc（免费）" in out
+    assert "GPU 烧钱档" in out
+    # 安全红线：cookie 明文绝不进 stdout
+    assert "fake-cookie-value" not in out
+
+
+def test_check_offline_when_probe_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "load_credential_farm", lambda: _FakeFarm)
+
+    async def _probe(cookie: str, *, timeout: float = 10.0) -> dict[str, Any]:
+        return {"ok": False, "reason": "未登录（code=-101，cookie 可能已失效）"}
+
+    monkeypatch.setattr(cli, "_probe_cookie", _probe)
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "在线校验=失败" in out
+    assert "受限（无在线凭证，大概率拿不到字幕轨）" in out
+    assert "请让用户重新扫码补号" in out
