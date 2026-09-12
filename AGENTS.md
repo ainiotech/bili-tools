@@ -10,16 +10,21 @@ bili-tools 是一个**独立的 B 站 skill 合集**：一组围绕「搜索 →
 
 ```
 bili-tools/
-├── skills/            # skill 真源（当前成员：bilibili 主入口 / bili-search / bili-transcript）
+├── skills/            # skill 真源（当前成员：bilibili 主入口 / bili-search / bili-download / bili-transcript）
 ├── skills-parked/     # 已开发但未启用的成员草稿，上架须项目主人明确许可
-├── docs/
+├── src/bili_tools/    # 引擎包（纯本地自包含）：bili_api / config / credit_farm / parser / search / download / transcript
+├── tests/             # 测试 213 项（全 mock，零网络零付费）
+├── docs/              # SETUP.md（逐项配置引导）
+├── pyproject.toml     # 包与依赖定义（pip install -e . 即装齐）
+├── .env.example       # 环境变量模板（复制为仓根 .env 再按需填）
 └── HANDOVER.md        # 批次交接（本文件不发布，见 .gitignore）
 ```
 
 ## 当前状态（接手必读）
 
-- 当前为公开仓库的 v0.1 骨架：skill 说明书已就位，但**后端引擎正在重建中**——skill 里的命令模板以 `<占位符>` 形式给出（如 `your-bili-server`），新 session 重建引擎后把它们落到真实可用。
-- 引擎重建的首要设计点：**凭证自包含**——做到「新用户扫码把自己的 B 站号入自己的池」，不绑死任何特定服务器。
+- 引擎已重建完成：仓内 Python 包 `src/bili_tools`，**纯本地自包含**——新用户扫码把自己的 B 站号入本地凭证池 `.data/bili_cookies.json`，不绑任何服务器。
+- skill 成员 = `bilibili` 主入口 + `bili-search` + `bili-download` + `bili-transcript` 四篇，说明书命令已落到真实 CLI（`python -m bili_tools.*`）；配置与新手引导见主入口 skill、`README.md` 与 `docs/SETUP.md`。
+- 测试 213 项（`tests/`，全 mock、零网络零付费）。
 - 参考实现材料保留在项目维护者的本地（`archive/`，不进公开仓）：一套完整可用的转写链装配/凭证轮询/自检/成本闸门逻辑，可移植不可引用。
 
 ## 产品规矩（项目主人明令，延续执行）
@@ -34,4 +39,4 @@ bili-tools/
 
 - 提交前必查：任何文件不得包含真实服务器 IP/域名/主机别名、真实账号 ID 或昵称、内部绝对路径、任何密钥或 Cookie 材料；
 - `.gitignore` 已挡住 `.env`、凭证文件、数据目录、HANDOVER.md、archive/ 等——新增敏感文件类型时先补 ignore 再提交；
-- 命令模板一律用占位符（如 `your-bili-server`），不写真实基础设施信息。
+- 命令模板一律用占位符，不写真实基础设施信息。

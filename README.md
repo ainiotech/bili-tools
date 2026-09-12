@@ -1,23 +1,75 @@
 # bili-tools
 
-独立的 B 站 skill 合集：围绕「搜索 → 下载 → 转写逐字稿」三步流的 agent 技能包，拿给其他用户或其他电脑的 Agent 直接用。
+独立的 B 站工具箱：围绕「搜索 → 下载 → 转写逐字稿」三步流的 agent 技能包 + 自包含本地引擎。**没有服务器**——所有能力都装在你自己的电脑上运行，用你自己的 B 站账号和你自己的大模型 key，拿给其他用户或其他电脑的 Agent 就能直接用。
 
 ## 成员
 
 | 技能 | 作用 |
 | --- | --- |
-| `bilibili` | 主入口：新手教程 + 任务路由（判断用哪个成员、要不要组合） |
-| `bili-search` | 按关键词在 B 站搜视频，产出清单（标题/UP主/播放/发布时间等） |
-| `bili-transcript` | 把 B 站视频转成逐字稿（原文 + 纠错稿 + 句级时间轴），支持单个/批量/关键词 |
+| `bilibili` | 主入口：安装配置引导 + 新手教程 + 任务路由（判断用哪个成员、要不要组合） |
+| `bili-search` | 按关键词在 B 站搜视频，产出清单 JSON（标题/UP主/播放/发布时间等） |
+| `bili-download` | 下载 B 站视频到本地：默认整视频，可只抽音频 |
+| `bili-transcript` | 把 B 站视频转成逐字稿（原文 + 校对稿 + 句级时间轴），支持单个/批量/关键词 |
 
-`skills-parked/` 里是已起草但未启用的扩展成员（评论、弹幕、UP 主数据等），默认不上架。
+`skills-parked/` 里是已起草但未启用的扩展成员草稿（评论、弹幕、UP 主数据等），默认不上架。
 
-## 状态
+## 安装
 
-v0.1 骨架：skill 说明书就绪，后端引擎重建中（命令模板当前以占位符给出）。规矩与接手说明见 `AGENTS.md`。
+要求 Python 3.10+。克隆仓库后，在项目根目录执行：
 
-## 设计原则
+```bash
+pip install -e .
+```
 
-- 说人话、免费优先、付费先确认；
-- 降级必报（没有大模型参与的环节会明确告诉你）；
-- 凭证自包含、永不入库。
+不想安装也行，所有命令前加 `PYTHONPATH=src` 即可（下文省略）。
+
+## 扫码登录（把自己的 B 站号存进本地凭证池）
+
+搜索、字幕、下载都需要一个登录态。扫一次码，号就存进本地凭证池（`.data/bili_cookies.json`，已被 .gitignore 挡住，永不入仓）：
+
+```bash
+python -m bili_tools.credit_farm --login-one mybili   # 生成二维码，手机 B 站 App 扫码确认
+python -m bili_tools.credit_farm --check              # 逐号在线校验（免费）
+```
+
+号名（`mybili`）随便起；以后号过期，重复第一条命令同名扫码即可更新。
+
+## 快速上手（三条命令）
+
+```bash
+# 1. 搜索：按关键词出一份视频清单
+python -m bili_tools.search "职场干货" --max-results 20 -o out/search.json
+
+# 2. 下载：把视频文件拿到本地（加 --audio-only 只要音频）
+python -m bili_tools.download BV1xx411c7mD -o downloads
+
+# 3. 转写：把视频转成逐字稿（先自检；没字幕的视频走大模型识别要花钱，加 --free-only 则只认免费字幕）
+python -m bili_tools.transcript --check
+python -m bili_tools.transcript BV1xx411c7mD
+```
+
+## 配置（重要：不配也能用，但只有免费档）
+
+复制仓根 `.env.example` 为 `.env`，按需填 key。**不配大模型 key 的后果必须知道**：逐字稿只有视频自带 CC 字幕的能免费转，没字幕的视频转不了，校对稿也不会经过大模型校对（纠错稿=原稿）；搜索、下载不受影响，照常免费。**逐项说明与新手引导步骤见 [docs/SETUP.md](docs/SETUP.md)**；把工具箱装给别人的 Agent 时，让它读主入口 skill `skills/bilibili/SKILL.md` 的「第一次使用先做配置检查」一节，它会带着用户补。
+
+关键变量一览（都可选，留空 = 对应能力如实降级）：
+
+- `NEWAPI_KEY` / `NEWAPI_BASE`：大模型网关（没字幕视频的识别、逐字稿校对、搜索智能选词共用）
+- `SILICONFLOW_API_KEY`：备用识别方案（免费额度）
+- `BILI_COOKIE` / `BILIBILI_COOKIE`：应急 cookie（正常用法是扫码入池，一般用不到）
+- `BILI_TRANSCRIBE_FFMPEG`：ffmpeg 路径（没字幕的长音频切片用；留空自动找 PATH）
+
+## 产品规矩
+
+- **免费优先、付费先确认**：有字幕的转写免费；没字幕走大模型识别约几分钱/条，动手前一定问你。
+- **没参与必须报**：任何环节没有大模型参与（校对跳过、识别改走替代方案），产物和输出里都如实标注，Agent 必须转述给你，禁止悄悄交付低质量结果。
+- **凭证安全**：cookie 和 key 只存本地文件，永不入仓、永不进对话；命令和日志不打印凭证明文。
+- GPU 租用档本项目不提供。
+
+## 给 Agent 的安装检查清单
+
+1. `pip install -e .` 装依赖；
+2. `cp .env.example .env`，引导用户按需填 key（讲清不配的后果，见 docs/SETUP.md）；
+3. 引导用户 `python -m bili_tools.credit_farm --login-one <号名>` 扫码入池；
+4. 跑 `python -m bili_tools.transcript --check` 确认可用范围；
+5. 以后用户说「把这段 B 站视频转成文字」，从 `skills/bilibili/SKILL.md` 路由到成员执行。
