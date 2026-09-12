@@ -1,0 +1,9 @@
+{
+  "keywords": {
+    "色情": {"reason": "违规内容", "source": "manual"},
+    "赌博": {"reason": "违规内容", "source": "manual"},
+    "毒品": {"reason": "违规内容", "source": "manual"},
+    "暴恐": {"reason": "违规内容", "source": "manual"},
+    "枪支": {"reason": "违规内容", "source": "manual"}
+  }
+}
