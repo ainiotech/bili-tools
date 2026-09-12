@@ -497,21 +497,27 @@ def test_cli_parser_defaults():
     assert args.no_cookie is False
     assert args.no_direct_link is False
 
+    # --audio-only 与 --full-video 互斥（同时指定应当报错退出）
+    try:
+        parser.parse_args(["BV1xx411c7mD", "--audio-only", "--full-video"])
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("--audio-only 与 --full-video 同时指定应报错")
 
-def test_cli_default_is_audio_only_and_passes_dirs(tmp_path: Path, monkeypatch, capsys):
+
+def test_cli_default_downloads_full_video_and_passes_dirs(tmp_path: Path, monkeypatch, capsys):
     captured: dict[str, Any] = {}
 
     async def fake_download_to_dir(video, output_dir, **kwargs):
         captured["video"] = video
         captured["output_dir"] = Path(output_dir)
         captured.update(kwargs)
-        return AudioDownloadResult(
+        return VideoDownloadResult(
             success=True,
-            local_path=tmp_path / "BV1xx411c7mD.m4a",
-            file_size_bytes=123,
-            duration=90.0,
-            converted=False,
-            note="本机未找到 ffmpeg，已保留原始音频格式",
+            local_path=tmp_path / "BV1xx411c7mD.mp4",
+            file_size_bytes=456,
+            duration=120.0,
         )
 
     monkeypatch.setattr(cli, "download_to_dir", fake_download_to_dir)
@@ -523,27 +529,37 @@ def test_cli_default_is_audio_only_and_passes_dirs(tmp_path: Path, monkeypatch, 
     assert code == 0
     assert captured["video"] == "BV1xx411c7mD"
     assert captured["output_dir"] == tmp_path
-    assert captured["audio_only"] is True  # 默认抽音频（转写链用途）
+    assert captured["audio_only"] is False  # 不给 --audio-only 就下整视频
     assert "下载完成" in out.out
-    assert "ffmpeg" in out.out  # 未转码要如实提示
+
+    # 显式 --full-video 与默认同义（兼容写法，行为不变）
+    assert cli.main(["BV1xx411c7mD", "--full-video", "-o", str(tmp_path)]) == 0
+    assert captured["audio_only"] is False
 
 
-def test_cli_full_video_flag(tmp_path: Path, monkeypatch):
+def test_cli_audio_only_flag_extracts_audio(tmp_path: Path, monkeypatch, capsys):
     captured: dict[str, Any] = {}
 
     async def fake_download_to_dir(video, output_dir, **kwargs):
         captured.update(kwargs)
-        return VideoDownloadResult(
-            success=True, local_path=tmp_path / "v.mp4", file_size_bytes=1, duration=3.0
+        return AudioDownloadResult(
+            success=True,
+            local_path=tmp_path / "BV1xx411c7mD.m4s",
+            file_size_bytes=123,
+            duration=90.0,
+            converted=False,
+            note="本机未找到 ffmpeg，已保留原始音频格式",
         )
 
     monkeypatch.setattr(cli, "download_to_dir", fake_download_to_dir)
     monkeypatch.setattr(cli, "_acquire_cookie", lambda credentials_file: "")
 
-    code = cli.main(["BV1xx411c7mD", "--full-video", "-o", str(tmp_path)])
+    code = cli.main(["BV1xx411c7mD", "--audio-only", "-o", str(tmp_path)])
+    out = capsys.readouterr()
 
     assert code == 0
-    assert captured["audio_only"] is False
+    assert captured["audio_only"] is True  # 显式 --audio-only 才抽音频
+    assert "ffmpeg" in out.out  # 未转码要如实提示
 
 
 def test_cli_reports_failure_exit_code(tmp_path: Path, monkeypatch, capsys):

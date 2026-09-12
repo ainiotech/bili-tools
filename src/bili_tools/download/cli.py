@@ -2,9 +2,9 @@
 
 用法::
 
-    python -m bili_tools.download BV1xx411c7mD -o downloads            # 默认只抽音频（转写用）
+    python -m bili_tools.download BV1xx411c7mD -o downloads                # 默认下整视频
     python -m bili_tools.download https://www.bilibili.com/video/BVxx -o downloads
-    python -m bili_tools.download BV1xx411c7mD --full-video -o downloads
+    python -m bili_tools.download BV1xx411c7mD --audio-only -o downloads   # 只抽音频（转写用）
 
 凭证：环境变量 ``BILI_COOKIE`` 优先，其次本地凭证池轮转（``--credentials-file``
 可指定池文件）。命令与日志不出现 cookie 明文。
@@ -36,18 +36,19 @@ def build_parser() -> argparse.ArgumentParser:
     """创建命令行参数解析器。"""
     parser = argparse.ArgumentParser(
         prog="python -m bili_tools.download",
-        description="下载 B 站音频流（转写用，默认）或整视频",
+        description="下载 B 站视频：默认下整视频，加 --audio-only 只抽音频流",
     )
     parser.add_argument("video", nargs="?", help="BV 号或视频 URL（必填）")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--audio-only",
         action="store_true",
-        help="只下载音频流（默认行为：转写链用，体积小）",
+        help="只下载音频流（转写链用，体积小；不加则下整视频）",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--full-video",
         action="store_true",
-        help="下载整视频（video-only mp4，无音轨）",
+        help="下载整视频（默认行为，显式指定更清楚）",
     )
     parser.add_argument(
         "--audio-format",
@@ -126,8 +127,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
 
-    # 默认只抽音频（转写链的核心用途），显式 --full-video 才下整视频
-    audio_only = not args.full_video
+    # 默认下整视频（bili-download 是用户直接用的独立 skill）；
+    # 转写链取音频走 create_bilibili_download_fn 编程接口，或显式加 --audio-only
+    audio_only = args.audio_only
 
     try:
         result = asyncio.run(
