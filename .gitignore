@@ -18,3 +18,8 @@ out/
 # 内部材料（不发布到公开仓）
 HANDOVER.md
 archive/
+
+# Python 构建产物
+build/
+dist/
+*.egg-info/
