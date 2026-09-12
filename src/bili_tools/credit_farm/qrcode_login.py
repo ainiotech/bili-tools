@@ -1,0 +1,263 @@
+"""B 站扫码登录（自实现 HTTP 轮询，aiohttp）。
+
+背景（必须保留的事故教训）：B 站现网扫码成功响应不再把 SESSDATA 等 cookie
+放在 ``data.url`` 的 query 参数里，而是只走 Set-Cookie 响应头；老实现按
+query 解析会得到「半截 cookie」。因此本模块：
+
+- 成功（``code == 0``）时优先收割 **Set-Cookie 响应头**，``data.url`` query
+  解析仅作兜底；
+- ``data.refresh_token`` 即 ac_time_value（换证凭证）；
+- **拿不到 SESSDATA 一律视为失败、拒绝落盘**（宁可报错也不写半残 cookie）；
+- cookie 串交给调用方写回本地凭证池，本模块不落盘任何凭证内容。
+
+交互流程（面向用户说人话）：生成二维码 PNG → 用户用手机 B 站 App 扫码 →
+每 3 秒轮询一次扫码状态。单个二维码约 3 分钟有效，超时自动重发新码，
+最多 3 张（``login_with_qrcode``）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import aiohttp
+
+try:  # qrcode 仅在渲染二维码 PNG 时需要
+    import qrcode
+except ModuleNotFoundError:  # pragma: no cover - 取决于部署环境
+    qrcode = None  # type: ignore[assignment]
+
+from ..bili_api import fetch_spi_buvid
+
+logger = logging.getLogger(__name__)
+
+_GENERATE_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
+_POLL_URL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll"
+_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://passport.bilibili.com/login",
+}
+
+_POLL_INTERVAL_SECONDS = 3
+_MAX_RETRIES = 3
+
+# 扫码成功响应头里关心的 cookie 名（其余 sid 等一并保留无害，但只取这几个）
+_WANTED_COOKIES = ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "buvid3")
+
+
+class QrCodeLoginTimeoutError(Exception):
+    """所有二维码尝试均超时/过期（调用方据此升级失败计数）。"""
+
+
+class QrLoginIncompleteCookieError(Exception):
+    """扫码确认成功但响应里没有 SESSDATA——拒绝落盘半残 cookie。"""
+
+
+@dataclass(frozen=True, slots=True)
+class QrLoginHandle:
+    """扫码登录句柄：qrcode_key（轮询凭证）+ 二维码内容（登录页 url）。"""
+
+    qrcode_key: str
+    login_url: str
+
+
+def _make_session() -> aiohttp.ClientSession:
+    """创建扫码会话（测试用 monkeypatch 替换为假会话）。"""
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=15), headers=_HEADERS
+    )
+
+
+def _render_qr_png(content: str) -> bytes:
+    """把二维码内容渲染成 PNG 图片字节。"""
+    if qrcode is None:
+        raise RuntimeError(
+            "当前环境未安装 qrcode 库，无法渲染二维码（pip install qrcode Pillow）"
+        )
+    img = qrcode.make(content)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _set_cookie_headers(headers: Any) -> list[str]:
+    """取响应里的 Set-Cookie 头列表（aiohttp CIMultiDict 支持 getall）。"""
+    if hasattr(headers, "getall"):
+        return list(headers.getall("Set-Cookie", []))
+    return [headers.get("Set-Cookie", "") or ""]
+
+
+def _harvest_set_cookie(set_cookie_parts: Iterable[str]) -> dict[str, str]:
+    """从 Set-Cookie 头里收割目标 cookie（同名取最后一个）。"""
+    jar: dict[str, str] = {}
+    for sc in set_cookie_parts:
+        first = sc.split(";", 1)[0]
+        if "=" not in first:
+            continue
+        key, value = first.split("=", 1)
+        key = key.strip()
+        if key in _WANTED_COOKIES:
+            jar[key] = value.strip()
+    return jar
+
+
+def _build_cookie_parts(jar: dict[str, str], ac_time_value: str) -> str:
+    """按消费方约定顺序拼装 cookie 字符串。
+
+    顺序固定：``SESSDATA=...; bili_jct=...; buvid3=...; DedeUserID=...; ac_time_value=...``。
+    """
+    parts: dict[str, str] = {}
+    for key in ("SESSDATA", "bili_jct", "buvid3", "DedeUserID"):
+        if jar.get(key):
+            parts[key] = jar[key]
+    if ac_time_value:
+        parts["ac_time_value"] = ac_time_value
+    return "; ".join(f"{key}={value}" for key, value in parts.items())
+
+
+async def start_qr_login(
+    account_name: str,
+    output_dir: Path | str,
+) -> tuple[QrLoginHandle, Path]:
+    """申请一个二维码，渲染成 PNG 存盘，返回轮询句柄 + 图片路径。"""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    async with _make_session() as session:
+        async with session.get(_GENERATE_URL) as resp:
+            resp.raise_for_status()
+            payload = await resp.json()
+    if payload.get("code") != 0:
+        raise RuntimeError(
+            f"申请二维码失败: code={payload.get('code')} {payload.get('message')}"
+        )
+    data = payload["data"]
+    handle = QrLoginHandle(qrcode_key=data["qrcode_key"], login_url=data["url"])
+    img_path = output_dir / f"qrcode_{account_name}.png"
+    img_path.write_bytes(_render_qr_png(handle.login_url))
+    logger.info("二维码已生成: account=%s path=%s", account_name, img_path)
+    return handle, img_path
+
+
+async def finish_qr_login(
+    qr: QrLoginHandle,
+    account_name: str,
+    timeout: int = 180,
+) -> str:
+    """等待一个已生成的二维码被扫码，返回新 cookie 串（含 ac_time_value）。
+
+    每 3 秒轮询一次，直到扫码成功、二维码过期或超时；成功时优先从
+    Set-Cookie 响应头收割登录态（url query 兜底），拿不到 SESSDATA 抛
+    ``QrLoginIncompleteCookieError`` 拒绝落盘。
+    """
+    return await _wait_for_scan(qr, account_name, timeout=timeout)
+
+
+async def _poll_once(
+    session: aiohttp.ClientSession,
+    qrcode_key: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """轮询一次扫码状态，返回 (data 子对象, Set-Cookie 头列表)。"""
+    async with session.get(_POLL_URL, params={"qrcode_key": qrcode_key}) as resp:
+        resp.raise_for_status()
+        payload = await resp.json()
+        set_cookie_parts = _set_cookie_headers(resp.headers)
+    return (payload.get("data") or {}), set_cookie_parts
+
+
+async def _wait_for_scan(
+    qr: QrLoginHandle,
+    account_name: str,
+    timeout: int | None,
+) -> str:
+    """轮询扫码状态直到成功或超时（核心循环）。
+
+    ``timeout`` 为 None 或 0 表示无限等待（直到二维码在服务端过期）。
+    """
+    start = time.monotonic()
+    async with _make_session() as session:
+        while True:
+            data, set_cookie_parts = await _poll_once(session, qr.qrcode_key)
+            code = data.get("code")
+
+            if code == 0:
+                ac_time_value = data.get("refresh_token") or ""
+                jar = _harvest_set_cookie(set_cookie_parts)
+                # 兜底：老格式在 data.url 的 query 里也带一份 cookie
+                query = urllib.parse.urlparse(data.get("url") or "").query
+                for key, value in urllib.parse.parse_qsl(query):
+                    if key in _WANTED_COOKIES:
+                        jar.setdefault(key, value)
+                if not jar.get("SESSDATA"):
+                    raise QrLoginIncompleteCookieError(
+                        f"扫码确认成功但响应无 SESSDATA: account={account_name}"
+                        "（Set-Cookie 与 url query 均未携带），拒绝落盘"
+                    )
+                if not jar.get("buvid3"):
+                    # buvid3 不在登录响应里，单独领一次（失败不阻断，非登录态关键项）
+                    try:
+                        jar["buvid3"], _buvid4 = await fetch_spi_buvid(session)
+                    except Exception as exc:  # noqa: BLE001 - 防御
+                        logger.warning("获取 buvid3 失败（不阻断）: %s", exc)
+                cookie = _build_cookie_parts(jar, ac_time_value)
+                logger.info("扫码登录成功: account=%s", account_name)
+                return cookie
+
+            if code == 86038:
+                raise TimeoutError(f"二维码已过期: account={account_name}")
+
+            # 86101 未扫码 / 86090 已扫码未确认 → 继续等待
+            elapsed = time.monotonic() - start
+            if timeout and elapsed >= timeout:
+                raise TimeoutError(
+                    f"扫码等待超时: account={account_name} after {timeout}s"
+                )
+
+            logger.debug(
+                "等待扫码: account=%s elapsed=%.0fs", account_name, elapsed
+            )
+            await asyncio.sleep(_POLL_INTERVAL_SECONDS)
+
+
+async def login_with_qrcode(
+    account_name: str,
+    output_dir: Path | str,
+    timeout: int = 180,
+    on_qr_ready: Callable[[Path, int, int], None] | None = None,
+) -> str:
+    """完整扫码登录：生成二维码 → 等扫码，超时重新生成，最多 ``_MAX_RETRIES`` 次。
+
+    二维码图片落盘到 ``output_dir/qrcode_{account_name}.png``（每次重试覆盖）。
+    ``on_qr_ready(图片路径, 第几张, 共几张)`` 在每张新码生成后回调（CLI 用来
+    提示用户扫码）。全部尝试超时后抛 ``QrCodeLoginTimeoutError``。
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    last_error: Exception | None = None
+    for attempt in range(1, _MAX_RETRIES + 1):
+        qr, img_path = await start_qr_login(account_name, output_dir)
+        if on_qr_ready is not None:
+            on_qr_ready(img_path, attempt, _MAX_RETRIES)
+        try:
+            return await _wait_for_scan(qr, account_name, timeout)
+        except TimeoutError as exc:
+            last_error = exc
+            logger.warning(
+                "扫码超时，重新生成二维码: account=%s (attempt %d/%d)",
+                account_name,
+                attempt,
+                _MAX_RETRIES,
+            )
+
+    raise QrCodeLoginTimeoutError(
+        f"扫码登录失败: account={account_name} after {_MAX_RETRIES} attempts"
+    ) from last_error
