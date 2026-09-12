@@ -50,7 +50,7 @@ python -m bili_tools.transcript BV1xx411c7mD
 
 ## 配置（重要：不配也能用，但只有免费档）
 
-复制仓根 `.env.example` 为 `.env`，按需填 key。**不配大模型 key 的后果必须知道**：逐字稿只有视频自带 CC 字幕的能免费转，没字幕的视频转不了，校对稿也不会经过大模型校对（纠错稿=原稿）；搜索、下载不受影响，照常免费。**逐项说明与新手引导步骤见 [docs/SETUP.md](docs/SETUP.md)**；把工具箱装给别人的 Agent 时，让它读主入口 skill `skills/bilibili/SKILL.md` 的「第一次使用先做配置检查」一节，它会带着用户补。
+复制仓根 `.env.example` 为 `.env`，按需填 key。**不配大模型 key 的后果必须知道**：逐字稿只有视频自带 CC 字幕的能免费转，没字幕的视频转不了，校对稿也不会经过大模型校对（校对稿=原稿）；搜索、下载不受影响，照常免费。**逐项说明与新手引导步骤见 [docs/SETUP.md](docs/SETUP.md)**；把工具箱装给别人的 Agent 时，让它读主入口 skill `skills/bilibili/SKILL.md` 的「第一次使用先做配置检查」一节，它会带着用户补。
 
 关键变量一览（都可选，留空 = 对应能力如实降级）：
 
