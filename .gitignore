@@ -1,0 +1,20 @@
+# 环境与产物
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.tmp/
+out/
+.data/
+
+# 凭证与密钥（永不入库）
+*cookies*.json
+*credentials*.json
+*.key
+*.pem
+*secret*
+
+# 内部材料（不发布到公开仓）
+HANDOVER.md
+archive/
