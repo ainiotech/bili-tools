@@ -8,6 +8,8 @@
 默认读写仓根 ``.data/`` 下的池文件与状态文件；``--login-one`` 出码走双通道：
 在 stdout 直接打印终端可扫的字符二维码（CLI/TUI 对着屏幕扫），同时把 PNG
 图片落盘到 ``.data/``（agent UI / 能看图的界面展示图片给用户扫）。
+每张码的图片是独立文件（``qrcode_<号名>_<第几张>.png``，避免 Windows
+看图器占用旧文件导致重写崩溃）；图片写不进时如实提示，只降级走字符码。
 输出里永远不出现 cookie 内容。
 """
 
@@ -166,11 +168,12 @@ async def _login_one(args: argparse.Namespace) -> int:
     _print(f"凭证池文件：{pool_path}")
     _print(
         f"每张二维码都会打印终端可扫的字符码，并存图片到 "
-        f"{qr_output_dir / f'qrcode_{name}.png'}"
-        "（用手机 B 站 App 扫码；有效期约 3 分钟，超时自动换新码，最多 3 张）"
+        f"{qr_output_dir / f'qrcode_{name}_<第几张>.png'}"
+        "（每张码一个独立文件，换码不覆盖旧图；用手机 B 站 App 扫码；"
+        "有效期约 3 分钟，超时自动换新码，最多 3 张）"
     )
 
-    def _on_qr_ready(path: Path, attempt: int, total: int, login_url: str) -> None:
+    def _on_qr_ready(path: Path | None, attempt: int, total: int, login_url: str) -> None:
         _print(f"[{attempt}/{total}] 二维码已生成（对着终端窗口或图片扫都行）：")
         try:
             art = render_qr_terminal(login_url)
@@ -179,7 +182,12 @@ async def _login_one(args: argparse.Namespace) -> int:
         else:
             _print("【终端字符码】用手机 B 站 App 对着屏幕扫，扫完在手机上点确认：")
             _print(art)
-        _print(f"【图片码】已保存到：{path}（窗口太窄码变形时改扫这张图）")
+        if path is None:
+            # 引擎侧 PNG 写不进（如 Windows 看图器占用文件）：如实报降级，
+            # 图片通道没了就扫屏幕字符码，登录轮询照常进行。
+            _print("图片码保存失败（图片文件可能被占用），请扫屏幕上的字符码。")
+        else:
+            _print(f"【图片码】已保存到：{path}（窗口太窄码变形时改扫这张图）")
 
     try:
         cookie = await login_with_qrcode(
