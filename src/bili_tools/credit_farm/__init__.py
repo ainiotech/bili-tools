@@ -23,6 +23,7 @@ from .qrcode_login import (
     QrLoginIncompleteCookieError,
     finish_qr_login,
     login_with_qrcode,
+    render_qr_terminal,
     start_qr_login,
 )
 from .store import upsert_cookie
@@ -41,6 +42,7 @@ __all__ = [
     "start_qr_login",
     "finish_qr_login",
     "login_with_qrcode",
+    "render_qr_terminal",
     "upsert_cookie",
     "__version__",
 ]

@@ -28,9 +28,11 @@ pip install -e .
 搜索、字幕、下载都需要一个登录态。扫一次码，号就存进本地凭证池（`.data/bili_cookies.json`，已被 .gitignore 挡住，永不入仓）：
 
 ```bash
-python -m bili_tools.credit_farm --login-one mybili   # 生成二维码，手机 B 站 App 扫码确认
+python -m bili_tools.credit_farm --login-one mybili   # 出码等手机 B 站 App 扫码确认
 python -m bili_tools.credit_farm --check              # 逐号在线校验（免费）
 ```
+
+二维码双通道出码：**字符二维码**直接打印在终端里，手机对着屏幕扫（Git Bash / Windows Terminal / 常见 Unix 终端，深色浅色主题都行）；**图片二维码**存为 `.data/qrcode_mybili.png`，任何能看图的界面都能扫——在 Agent 聊天界面里跑的，让 Agent 把这张图展示给你扫。每张码约 3 分钟有效，超时自动换新码，最多 3 张。
 
 号名（`mybili`）随便起；以后号过期，重复第一条命令同名扫码即可更新。
 
@@ -70,6 +72,6 @@ python -m bili_tools.transcript BV1xx411c7mD
 
 1. `pip install -e .` 装依赖；
 2. `cp .env.example .env`，引导用户按需填 key（讲清不配的后果，见 docs/SETUP.md）；
-3. 引导用户 `python -m bili_tools.credit_farm --login-one <号名>` 扫码入池；
+3. 引导用户 `python -m bili_tools.credit_farm --login-one <号名>` 扫码入池（命令同时打印终端字符二维码并保存 PNG 图片：用户在终端前就扫屏幕，你在能看图的界面就把 PNG 展示给用户扫）；
 4. 跑 `python -m bili_tools.transcript --check` 确认可用范围；
 5. 以后用户说「把这段 B 站视频转成文字」，从 `skills/bilibili/SKILL.md` 路由到成员执行。

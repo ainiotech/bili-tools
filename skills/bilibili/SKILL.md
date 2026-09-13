@@ -68,8 +68,11 @@ python -m bili_tools.transcript --check
 python -m bili_tools.credit_farm --login-one mybili
 ```
 
-- 命令会在 `.data/qrcode_mybili.png` 生成一张二维码图片（每张约 3 分钟有效，过期自动换，最多换 3 张）。
-- 把这张图片**展示给用户本人**，让他用手机 B 站 App 扫码并在手机上点确认——扫码这个动作只能用户本人做，不要代扫、不要催。
+- 命令出码走**双通道**：终端直接打印**字符二维码**（白底黑码，深浅色终端都对着屏幕扫），同时把**图片二维码**存到 `.data/qrcode_mybili.png`。每张约 3 分钟有效，过期自动换码，最多换 3 张——每张新码都同时走这两个通道。
+- 按你（Agent）所在的界面选通道：
+  - **CLI / TUI（用户自己盯着终端）**：终端里的字符码直接用手机扫屏幕即可，不用去找图片。
+  - **Agent UI（用户在聊天界面里能看图）**：用户看不到终端画面，你要把命令输出里给出的 PNG 路径对应的图片**展示给用户**让他扫。
+- 扫码这个动作只能用户本人做（手机 B 站 App 扫完还要在手机上点确认），不要代扫、不要催。
 - 扫完后终端会提示入池成功；再跑一次 `python -m bili_tools.credit_farm --check` 确认「在线校验=通过」。
 - 号名（如 `mybili`）随便起，以后号过期就重复这条命令同名扫码，会自动更新。
 
@@ -178,7 +181,7 @@ python -m bili_tools.credit_farm --login-one mybili
 任何成员出现「返回全空、B 站风控报错（-352/-412）、登录失效」类症状时：
 
 1. 先跑免费自检：`python -m bili_tools.transcript --check`，看凭证池里哪个号「在线校验=失败」；
-2. 号过期必须由**用户本人手机扫码**更新：`python -m bili_tools.credit_farm --login-one <原号名>`，把生成的二维码图片（`.data/qrcode_<号名>.png`）展示给用户扫码，扫完再 `--check` 确认通过；
+2. 号过期必须由**用户本人手机扫码**更新：`python -m bili_tools.credit_farm --login-one <原号名>`。命令同时打印终端可扫的字符二维码并保存图片（`.data/qrcode_<号名>.png`）——用户在终端前就扫屏幕字符码；Agent 界面（能看图）就把 PNG 图片展示给用户扫。扫完再 `--check` 确认通过；
 3. 池里完全没号就按上面的引导入一个新号；
 4. 不要试图绕过风控、伪造 cookie、读取或打印凭证内容。
 
