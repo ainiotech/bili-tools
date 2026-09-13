@@ -392,7 +392,7 @@ async def test_start_qr_login_writes_png(tmp_path: Path, monkeypatch: pytest.Mon
     _use_qr_session(monkeypatch, session)
     handle, img_path = await qrcode_login.start_qr_login("我的小号", tmp_path)
     assert handle.qrcode_key == "key-1"
-    assert img_path == tmp_path / "qrcode_我的小号.png"
+    assert img_path == tmp_path / "qrcode_我的小号_1.png"
     assert img_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
@@ -517,11 +517,15 @@ async def test_login_with_qrcode_retries_then_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     attempts: list[tuple[int, str]] = []
+    started: list[int] = []
 
-    async def _fake_start(account_name: str, output_dir: Any) -> tuple[QrLoginHandle, Path]:
+    async def _fake_start(
+        account_name: str, output_dir: Any, attempt: int = 1
+    ) -> tuple[QrLoginHandle, Path]:
+        started.append(attempt)
         return (
             QrLoginHandle("key", "https://passport/login?k=retry"),
-            tmp_path / "q.png",
+            tmp_path / f"q_{attempt}.png",
         )
 
     calls = {"n": 0}
@@ -543,6 +547,8 @@ async def test_login_with_qrcode_retries_then_success(
     # 每张码（含重发）都回调，且带上二维码内容供终端字符渲染
     assert attempts == [(1, "https://passport/login?k=retry"), (2, "https://passport/login?k=retry")]
     assert calls["n"] == 2
+    # 换码必须把张序传给落盘函数（每张码独立文件名的前提）
+    assert started == [1, 2]
 
 
 async def test_login_with_qrcode_all_timeouts_raises(
@@ -550,7 +556,9 @@ async def test_login_with_qrcode_all_timeouts_raises(
 ) -> None:
     started: list[int] = []
 
-    async def _fake_start(account_name: str, output_dir: Any) -> tuple[QrLoginHandle, Path]:
+    async def _fake_start(
+        account_name: str, output_dir: Any, attempt: int = 1
+    ) -> tuple[QrLoginHandle, Path]:
         started.append(1)
         return QrLoginHandle("key", "https://passport/login"), tmp_path / "q.png"
 
@@ -563,6 +571,85 @@ async def test_login_with_qrcode_all_timeouts_raises(
     with pytest.raises(QrCodeLoginTimeoutError):
         await login_with_qrcode("我的小号", tmp_path)
     assert len(started) == qrcode_login._MAX_RETRIES == 3
+
+
+async def test_start_qr_login_each_attempt_writes_own_png(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每张码文件名带张序（qrcode_<号名>_<attempt>.png），换码绝不重写同路径。"""
+
+    def _handler(url: str, kwargs: dict) -> FakeQrResponse:
+        return FakeQrResponse(
+            {"code": 0, "data": {"qrcode_key": "key-1", "url": "https://passport/login?k=1"}}
+        )
+
+    _use_qr_session(monkeypatch, FakeQrSession(_handler))
+    _, p2 = await qrcode_login.start_qr_login("我的小号", tmp_path, 2)
+    _, p3 = await qrcode_login.start_qr_login("我的小号", tmp_path, 3)
+    assert p2 == tmp_path / "qrcode_我的小号_2.png"
+    assert p3 == tmp_path / "qrcode_我的小号_3.png"
+    assert p2.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    assert p3.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+async def test_start_qr_login_png_write_oserror_degrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PNG 写不进（Windows 看图器占用文件抛 OSError）不许崩：图片路径降级为 None。"""
+    _use_qr_session(
+        monkeypatch,
+        FakeQrSession(
+            lambda url, kwargs: FakeQrResponse(
+                {
+                    "code": 0,
+                    "data": {"qrcode_key": "key-1", "url": "https://passport/login?k=1"},
+                }
+            )
+        ),
+    )
+
+    def _locked(self: Path, data: Any) -> int:
+        raise OSError(22, "Invalid argument")
+
+    monkeypatch.setattr(Path, "write_bytes", _locked)
+    handle, img_path = await qrcode_login.start_qr_login("我的小号", tmp_path, 2)
+    assert handle.qrcode_key == "key-1"  # 轮询句柄照常返回，登录流程继续
+    assert img_path is None  # 图片通道降级：如实以 None 告知调用方
+
+
+async def test_login_with_qrcode_survives_locked_png(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """端到端：每张 PNG 都写不进，登录轮询与取号照常完成，回调收到 None 路径。"""
+    monkeypatch.setattr(qrcode_login, "_POLL_INTERVAL_SECONDS", 0)
+
+    def _handler(url: str, kwargs: dict) -> FakeQrResponse:
+        if "generate" in url:
+            return FakeQrResponse(
+                {
+                    "code": 0,
+                    "data": {"qrcode_key": "key-1", "url": "https://passport/login?k=1"},
+                }
+            )
+        if "finger/spi" in url:
+            return FakeQrResponse({"code": 0, "data": {"b_3": "b3", "b_4": "b4"}})
+        return _poll_response(
+            {"code": 0, "refresh_token": "ac"},
+            set_cookie=["SESSDATA=sess; Path=/"],
+        )
+
+    _use_qr_session(monkeypatch, FakeQrSession(_handler))
+
+    def _locked(self: Path, data: Any) -> int:
+        raise OSError(22, "Invalid argument")
+
+    monkeypatch.setattr(Path, "write_bytes", _locked)
+    seen: list[Any] = []
+    cookie = await login_with_qrcode(
+        "我的小号", tmp_path, on_qr_ready=lambda p, a, t, u: seen.append(p)
+    )
+    assert cookie == "SESSDATA=sess; buvid3=b3; ac_time_value=ac"
+    assert seen == [None]  # 图片通道降级如实告知，第一张码就扫码成功
 
 
 # ---------------------------------------------------------------------------
@@ -718,7 +805,7 @@ def test_cli_login_one_creates_pool_entry_without_printing_secret(
 
     async def _fake_login(account_name: str, output_dir: Any, *, timeout: int, on_qr_ready: Any) -> str:
         on_qr_ready(
-            Path(output_dir) / f"qrcode_{account_name}.png", 1, 3, _QR_TEST_URL
+            Path(output_dir) / f"qrcode_{account_name}_1.png", 1, 3, _QR_TEST_URL
         )
         return "SESSDATA=SECRET-COOKIE; bili_jct=csrf"
 
@@ -738,7 +825,7 @@ def test_cli_login_one_creates_pool_entry_without_printing_secret(
     assert "终端字符码" in out
     assert "\x1b[47;30m" in out
     assert any(g in out for g in "▀▄█")
-    assert str(qr_dir / "qrcode_我的小号.png") in out
+    assert str(qr_dir / "qrcode_我的小号_1.png") in out
     assert "SECRET-COOKIE" not in out  # 凭证内容绝不打印
 
     data = json.loads(pool.read_text(encoding="utf-8"))
@@ -753,8 +840,8 @@ def test_cli_login_one_reissued_qr_also_dual_channel(
     pool = tmp_path / ".data" / "bili_cookies.json"
 
     async def _fake_login(account_name: str, output_dir: Any, *, timeout: int, on_qr_ready: Any) -> str:
-        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}.png", 1, 3, _QR_TEST_URL)
-        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}.png", 2, 3, _QR_TEST_URL + "&r=2")
+        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}_1.png", 1, 3, _QR_TEST_URL)
+        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}_2.png", 2, 3, _QR_TEST_URL + "&r=2")
         return "SESSDATA=sess"
 
     monkeypatch.setattr(cli, "login_with_qrcode", _fake_login)
@@ -781,7 +868,7 @@ def test_cli_login_one_terminal_render_failure_falls_back_to_png(
         raise RuntimeError("渲染爆炸")
 
     async def _fake_login(account_name: str, output_dir: Any, *, timeout: int, on_qr_ready: Any) -> str:
-        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}.png", 1, 3, _QR_TEST_URL)
+        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}_1.png", 1, 3, _QR_TEST_URL)
         return "SESSDATA=sess"
 
     monkeypatch.setattr(cli, "login_with_qrcode", _fake_login)
@@ -795,8 +882,37 @@ def test_cli_login_one_terminal_render_failure_falls_back_to_png(
     out = capsys.readouterr().out
     assert exit_code == 0
     assert "终端字符二维码渲染失败" in out  # 降级必须明说
-    assert "qrcode_我的小号.png" in out  # 图片通道不受影响
+    assert "qrcode_我的小号_1.png" in out  # 图片通道不受影响
     assert "\x1b[47;30m" not in out  # 没有残缺的字符码输出
+
+
+def test_cli_login_one_png_save_failure_degrades_honestly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """回调收到 None 图片路径（PNG 被占用写不进）：如实提示改扫字符码，
+    终端字符码照常打印、登录流程继续走完。"""
+    pool = tmp_path / ".data" / "bili_cookies.json"
+
+    async def _fake_login(account_name: str, output_dir: Any, *, timeout: int, on_qr_ready: Any) -> str:
+        on_qr_ready(None, 1, 3, _QR_TEST_URL)  # 引擎侧 PNG 保存失败
+        on_qr_ready(Path(output_dir) / f"qrcode_{account_name}_2.png", 2, 3, _QR_TEST_URL + "&r=2")
+        return "SESSDATA=sess"
+
+    monkeypatch.setattr(cli, "login_with_qrcode", _fake_login)
+    exit_code = cli.main(
+        [
+            "--file", str(pool), "--state-file", str(tmp_path / "state.json"),
+            "--qr-output-dir", str(tmp_path / ".data"), "--login-one", "我的小号",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "图片码保存失败" in out  # 降级必须明说
+    assert "请扫屏幕上的字符码" in out
+    assert "\x1b[47;30m" in out  # 图片挂了字符码通道照常
+    assert "qrcode_我的小号_2.png" in out  # 后续码图片通道恢复照常打路径
+    data = json.loads(pool.read_text(encoding="utf-8"))
+    assert data[0]["cookie"] == "SESSDATA=sess"  # 登录结果不受图片通道影响
 
 
 def test_cli_login_one_failure_returns_1_and_writes_nothing(

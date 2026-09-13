@@ -58,7 +58,7 @@ JSON 结构为 `{"stats": {...}, "videos": [...]}`。每条视频含 `video_id`�
 返回条数全空、stderr 出现风控或登录相关报错（-352/-412）时：
 
 1. 先跑免费自检：`python -m bili_tools.transcript --check`，确认凭证池里哪个账号「在线校验=失败」；
-2. 号过期由用户本人手机扫码更新：`python -m bili_tools.credit_farm --login-one <原号名>`。命令同时打印终端可扫的字符二维码并保存图片（`.data/qrcode_<号名>.png`）——用户在终端前就扫屏幕字符码；Agent 界面（能看图）就把 PNG 图片展示给用户扫；
+2. 号过期由用户本人手机扫码更新：`python -m bili_tools.credit_farm --login-one <原号名>`。命令同时打印终端可扫的字符二维码并保存图片（`.data/qrcode_<号名>_<第几张>.png`，文件名带张序，以命令输出里打印的图片路径为准）——用户在终端前就扫屏幕字符码；Agent 界面（能看图）就把 PNG 图片展示给用户扫；
 3. 不要试图伪造或读取 cookie 内容，不要在别人的机器上登自己的号。
 
 ## 常见坑

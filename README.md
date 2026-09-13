@@ -32,7 +32,7 @@ python -m bili_tools.credit_farm --login-one mybili   # 出码等手机 B 站 Ap
 python -m bili_tools.credit_farm --check              # 逐号在线校验（免费）
 ```
 
-二维码双通道出码：**字符二维码**直接打印在终端里，手机对着屏幕扫（Git Bash / Windows Terminal / 常见 Unix 终端，深色浅色主题都行）；**图片二维码**存为 `.data/qrcode_mybili.png`，任何能看图的界面都能扫——在 Agent 聊天界面里跑的，让 Agent 把这张图展示给你扫。每张码约 3 分钟有效，超时自动换新码，最多 3 张。
+二维码双通道出码：**字符二维码**直接打印在终端里，手机对着屏幕扫（Git Bash / Windows Terminal / 常见 Unix 终端，深色浅色主题都行）；**图片二维码**存为 `.data/qrcode_mybili_<第几张>.png`（文件名带张序，每张码一个独立文件，以命令输出里打印的路径为准），任何能看图的界面都能扫——在 Agent 聊天界面里跑的，让 Agent 把这张图展示给你扫。每张码约 3 分钟有效，超时自动换新码，最多 3 张。
 
 号名（`mybili`）随便起；以后号过期，重复第一条命令同名扫码即可更新。
 

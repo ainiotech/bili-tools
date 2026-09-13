@@ -14,6 +14,11 @@ query 解析会得到「半截 cookie」。因此本模块：
 落盘 PNG 图片）→ 用户用手机 B 站 App 扫码 →
 每 3 秒轮询一次扫码状态。单个二维码约 3 分钟有效，超时自动重发新码，
 最多 3 张（``login_with_qrcode``）。
+
+Windows 真机教训：换码时不许重写同一路径 PNG——用户常开着看图器看上一张
+码，文件被占用，同路径重写会抛 OSError 崩掉整个登录。因此每张码落盘
+独立文件名 ``qrcode_<号名>_<第几张>.png``；PNG 写不进也只是降级图片通道
+（如实提示改扫屏幕字符码），登录轮询绝不因此中断。
 """
 
 from __future__ import annotations
@@ -190,8 +195,15 @@ def _build_cookie_parts(jar: dict[str, str], ac_time_value: str) -> str:
 async def start_qr_login(
     account_name: str,
     output_dir: Path | str,
-) -> tuple[QrLoginHandle, Path]:
-    """申请一个二维码，渲染成 PNG 存盘，返回轮询句柄 + 图片路径。"""
+    attempt: int = 1,
+) -> tuple[QrLoginHandle, Path | None]:
+    """申请一个二维码，渲染成 PNG 存盘，返回轮询句柄 + 图片路径。
+
+    图片文件名带张序 ``qrcode_<号名>_<attempt>.png``：每张码独立文件，
+    从根上避开换码时重写同路径撞 Windows 看图器文件锁。
+    PNG 写不进（文件被占用等 OSError）**不抛错**：只降级图片通道，
+    返回图片路径 None，终端字符码通道与登录轮询不受影响。
+    """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     async with _make_session() as session:
@@ -204,8 +216,19 @@ async def start_qr_login(
         )
     data = payload["data"]
     handle = QrLoginHandle(qrcode_key=data["qrcode_key"], login_url=data["url"])
-    img_path = output_dir / f"qrcode_{account_name}.png"
-    img_path.write_bytes(_render_qr_png(handle.login_url))
+    img_path = output_dir / f"qrcode_{account_name}_{attempt}.png"
+    try:
+        img_path.write_bytes(_render_qr_png(handle.login_url))
+    except OSError as exc:
+        # 典型场景：Windows 下看图器开着上一张码占用文件。图片通道降级即可，
+        # 二维码内容仍在句柄里（终端字符码照常能打），登录流程不许崩。
+        logger.warning(
+            "二维码 PNG 保存失败，图片通道降级（请改扫终端字符码）: account=%s path=%s err=%s",
+            account_name,
+            img_path,
+            exc,
+        )
+        return handle, None
     logger.info("二维码已生成: account=%s path=%s", account_name, img_path)
     return handle, img_path
 
@@ -294,13 +317,15 @@ async def login_with_qrcode(
     account_name: str,
     output_dir: Path | str,
     timeout: int = 180,
-    on_qr_ready: Callable[[Path, int, int, str], None] | None = None,
+    on_qr_ready: Callable[[Path | None, int, int, str], None] | None = None,
 ) -> str:
     """完整扫码登录：生成二维码 → 等扫码，超时重新生成，最多 ``_MAX_RETRIES`` 次。
 
-    二维码图片落盘到 ``output_dir/qrcode_{account_name}.png``（每次重试覆盖）。
-    ``on_qr_ready(图片路径, 第几张, 共几张, 二维码内容)`` 在每张新码生成后回调
-    （CLI 据此打印终端字符码并提示扫码；内容只是登录页 URL，不含凭证）。
+    二维码图片落盘到 ``output_dir/qrcode_{account_name}_{第几张}.png``
+    （每张码独立文件，绝不重写同路径——防 Windows 看图器占用旧文件撞锁崩溃）。
+    ``on_qr_ready(图片路径或 None, 第几张, 共几张, 二维码内容)`` 在每张新码
+    生成后回调（CLI 据此打印终端字符码并提示扫码；内容只是登录页 URL，不含
+    凭证；图片路径为 None 表示 PNG 保存失败，只降级图片通道，轮询照常）。
     全部尝试超时后抛 ``QrCodeLoginTimeoutError``。
     """
     output_dir = Path(output_dir)
@@ -308,7 +333,7 @@ async def login_with_qrcode(
 
     last_error: Exception | None = None
     for attempt in range(1, _MAX_RETRIES + 1):
-        qr, img_path = await start_qr_login(account_name, output_dir)
+        qr, img_path = await start_qr_login(account_name, output_dir, attempt)
         if on_qr_ready is not None:
             on_qr_ready(img_path, attempt, _MAX_RETRIES, qr.login_url)
         try:
