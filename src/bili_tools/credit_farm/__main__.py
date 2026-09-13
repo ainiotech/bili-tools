@@ -5,8 +5,10 @@
     python -m bili_tools.credit_farm --check
     python -m bili_tools.credit_farm --login-one 我的小号
 
-默认读写仓根 ``.data/`` 下的池文件与状态文件；二维码 PNG 默认也落在
-``.data/``。输出里永远不出现 cookie 内容。
+默认读写仓根 ``.data/`` 下的池文件与状态文件；``--login-one`` 出码走双通道：
+在 stdout 直接打印终端可扫的字符二维码（CLI/TUI 对着屏幕扫），同时把 PNG
+图片落盘到 ``.data/``（agent UI / 能看图的界面展示图片给用户扫）。
+输出里永远不出现 cookie 内容。
 """
 
 from __future__ import annotations
@@ -20,7 +22,11 @@ from typing import Sequence
 from .. import config
 from ..bili_api import check_login
 from .farm import CredentialFarm
-from .qrcode_login import QrCodeLoginTimeoutError, login_with_qrcode
+from .qrcode_login import (
+    QrCodeLoginTimeoutError,
+    login_with_qrcode,
+    render_qr_terminal,
+)
 from .store import upsert_cookie
 
 
@@ -72,7 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--login-one", metavar="号名",
-        help="扫码补号/新号入池：生成二维码 PNG 等扫码（约 3 分钟时效，超时自动重发，最多 3 张）",
+        help=(
+            "扫码补号/新号入池：打印终端可扫的字符二维码并保存 PNG 图等扫码"
+            "（约 3 分钟时效，超时自动重发，最多 3 张）"
+        ),
     )
     return parser
 
@@ -156,12 +165,21 @@ async def _login_one(args: argparse.Namespace) -> int:
     _print(f"账号：{name}｜{role}")
     _print(f"凭证池文件：{pool_path}")
     _print(
-        f"二维码将保存到：{qr_output_dir / f'qrcode_{name}.png'}"
-        "（请用手机打开 B 站 App 扫码；有效期约 3 分钟，超时自动换新码，最多 3 张）"
+        f"每张二维码都会打印终端可扫的字符码，并存图片到 "
+        f"{qr_output_dir / f'qrcode_{name}.png'}"
+        "（用手机 B 站 App 扫码；有效期约 3 分钟，超时自动换新码，最多 3 张）"
     )
 
-    def _on_qr_ready(path: Path, attempt: int, total: int) -> None:
-        _print(f"[{attempt}/{total}] 二维码已生成：{path}（请扫码）")
+    def _on_qr_ready(path: Path, attempt: int, total: int, login_url: str) -> None:
+        _print(f"[{attempt}/{total}] 二维码已生成（对着终端窗口或图片扫都行）：")
+        try:
+            art = render_qr_terminal(login_url)
+        except Exception as exc:  # noqa: BLE001 - 字符码失败只降级走图片，不阻断扫码
+            _print(f"终端字符二维码渲染失败（{type(exc).__name__}: {exc}），请扫图片。")
+        else:
+            _print("【终端字符码】用手机 B 站 App 对着屏幕扫，扫完在手机上点确认：")
+            _print(art)
+        _print(f"【图片码】已保存到：{path}（窗口太窄码变形时改扫这张图）")
 
     try:
         cookie = await login_with_qrcode(

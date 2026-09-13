@@ -10,7 +10,8 @@ query 解析会得到「半截 cookie」。因此本模块：
 - **拿不到 SESSDATA 一律视为失败、拒绝落盘**（宁可报错也不写半残 cookie）；
 - cookie 串交给调用方写回本地凭证池，本模块不落盘任何凭证内容。
 
-交互流程（面向用户说人话）：生成二维码 PNG → 用户用手机 B 站 App 扫码 →
+交互流程（面向用户说人话）：生成二维码（终端直接打印可扫的字符码，同时
+落盘 PNG 图片）→ 用户用手机 B 站 App 扫码 →
 每 3 秒轮询一次扫码状态。单个二维码约 3 分钟有效，超时自动重发新码，
 最多 3 张（``login_with_qrcode``）。
 """
@@ -87,6 +88,68 @@ def _render_qr_png(content: str) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+# 终端字符码的空白边距（quiet zone）：四周各 4 个模块，与 PNG 默认一致；
+# 一个模块横向占 2 个字符宽（▀/▄/█ 字形接近正方形），纵向两行模块压成一行文字。
+_QR_TERMINAL_QUIET_ZONE = 4
+
+# 半块渲染的 ANSI 颜色：白底（47）+ 黑字（30），每行独立上色并在行尾复位，
+# 深色/浅色终端主题下都是「白底黑码」，不依赖终端配色即可扫。
+_ANSI_WHITE_ON = "\x1b[0m\x1b[47;30m"
+_ANSI_RESET = "\x1b[0m"
+
+
+def render_qr_terminal(content: str) -> str:
+    """把二维码内容渲染成终端可扫的字符画（半块字符 + ANSI 黑白）。
+
+    返回多行字符串：每行文字行首带 ANSI 白底黑字前缀、行尾复位，行间用
+    ``\\n`` 分隔。
+    两个像素行压成一个字符行（▀=上半黑、▄=下半黑、█=全黑、空格=全白），
+    四周留 ``_QR_TERMINAL_QUIET_ZONE`` 模块宽度的白边。
+
+    二维码内容只是登录页 URL（不含任何 cookie/凭证），可放心打印。
+    """
+    if qrcode is None:
+        raise RuntimeError(
+            "当前环境未安装 qrcode 库，无法渲染终端字符二维码（pip install qrcode）"
+        )
+    qr = qrcode.QRCode(border=0)
+    qr.add_data(content)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()  # matrix[行][列]，True=黑模块
+    size = len(matrix)
+    zone = _QR_TERMINAL_QUIET_ZONE
+    total = size + zone * 2  # 加白边后的模块边长
+
+    lines: list[str] = []
+    for row in range(0, total, 2):  # 每次吃掉两行模块，产出一行文字
+        cells: list[str] = []
+        for col in range(total):
+            top = _module_black(matrix, size, zone, row, col)
+            bottom = _module_black(matrix, size, zone, row + 1, col)
+            if top and bottom:
+                glyph = "█"
+            elif top:
+                glyph = "▀"
+            elif bottom:
+                glyph = "▄"
+            else:
+                glyph = " "
+            cells.append(glyph * 2)  # 一模块占 2 字符宽
+        lines.append(_ANSI_WHITE_ON + "".join(cells) + _ANSI_RESET)
+    return "\n".join(lines)
+
+
+def _module_black(
+    matrix: list[list[bool]], size: int, zone: int, row: int, col: int
+) -> bool:
+    """取加白边坐标系下 (row, col) 模块是否黑色；白边与越界都算白色。"""
+    r = row - zone
+    c = col - zone
+    if r < 0 or r >= size or c < 0 or c >= size:
+        return False
+    return bool(matrix[r][c])
 
 
 def _set_cookie_headers(headers: Any) -> list[str]:
@@ -231,13 +294,14 @@ async def login_with_qrcode(
     account_name: str,
     output_dir: Path | str,
     timeout: int = 180,
-    on_qr_ready: Callable[[Path, int, int], None] | None = None,
+    on_qr_ready: Callable[[Path, int, int, str], None] | None = None,
 ) -> str:
     """完整扫码登录：生成二维码 → 等扫码，超时重新生成，最多 ``_MAX_RETRIES`` 次。
 
     二维码图片落盘到 ``output_dir/qrcode_{account_name}.png``（每次重试覆盖）。
-    ``on_qr_ready(图片路径, 第几张, 共几张)`` 在每张新码生成后回调（CLI 用来
-    提示用户扫码）。全部尝试超时后抛 ``QrCodeLoginTimeoutError``。
+    ``on_qr_ready(图片路径, 第几张, 共几张, 二维码内容)`` 在每张新码生成后回调
+    （CLI 据此打印终端字符码并提示扫码；内容只是登录页 URL，不含凭证）。
+    全部尝试超时后抛 ``QrCodeLoginTimeoutError``。
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -246,7 +310,7 @@ async def login_with_qrcode(
     for attempt in range(1, _MAX_RETRIES + 1):
         qr, img_path = await start_qr_login(account_name, output_dir)
         if on_qr_ready is not None:
-            on_qr_ready(img_path, attempt, _MAX_RETRIES)
+            on_qr_ready(img_path, attempt, _MAX_RETRIES, qr.login_url)
         try:
             return await _wait_for_scan(qr, account_name, timeout)
         except TimeoutError as exc:
