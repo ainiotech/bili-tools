@@ -16,7 +16,7 @@ description: bili-tools（B站工具箱）成员之一。按关键词在 B 站�
 ## 前提
 
 - 引擎已安装：`pip install -e .` 装好后命令在**任何目录**可跑；未安装时须在**仓库根目录**临时指定代码位置——Git Bash / macOS / Linux：`PYTHONPATH=src python -m bili_tools.search ...`；Windows PowerShell：`$env:PYTHONPATH="src"; python -m ...`；Windows CMD：`set PYTHONPATH=src&& python -m ...`。装没装好可用 `python -m bili_tools.search --help` 验证（能打印参数表即在）。缺依赖会退出码 3 并给中文提示。
-- 凭证：工具自己按顺序取——环境变量 `BILI_COOKIE` 优先，其次从本地凭证池轮转取一个可用号（默认池文件是**仓库根目录** `.data/bili_cookies.json`——`--login-one` 扫码写入的就是这里；`--credentials-file` 可显式指定，若命令运行目录下恰好有 `.data/` 池文件也会被优先探测到），取不到就以未登录状态搜索（结果可能更少、更易被 B 站拦截）。**命令与日志里永远不出现 cookie 明文。**
+- 凭证：工具自己按顺序取——环境变量 `BILI_COOKIE` 优先；其次从本地凭证池轮转取一个可用号。**未显式指定时，池文件的默认探测顺序是「先看命令运行目录下的 `.data/bili_cookies.json`（存在即优先），再看仓库根目录的 `.data/bili_cookies.json`」**（`--login-one` 扫码默认写入的是仓根那份；要跨目录始终用同一个池，建议显式 `--credentials-file <仓根>/.data/bili_cookies.json`）。取不到就以未登录状态搜索（结果可能更少、更易被 B 站拦截）。**命令与日志里永远不出现 cookie 明文。**
 
 ## 怎么调
 
@@ -38,7 +38,7 @@ python -m bili_tools.search "职场干货" --max-results 20 --auto -o out/search
 | `--stale-min-views N` | 陈旧视频最低播放量阈值，默认 100（发布超过 stale-days 天且播放低于此值的视频被过滤） |
 | `--no-enrich-fans` | 关闭 UP 主粉丝数补齐（默认开启，走 B 站公开接口，免费） |
 | `-o/--output PATH` | 产物 JSON 路径（不指定则打印到终端） |
-| `--credentials-file PATH` | 本地凭证池文件路径（默认可用仓库根目录 `.data/bili_cookies.json`；也可用 `.env` 的 `BILI_CREDENTIALS_FILE` 指定位置） |
+| `--credentials-file PATH` | 本地凭证池文件路径。不指定时按 `.env` 的 `BILI_CREDENTIALS_FILE` > 命令运行目录 `.data/bili_cookies.json`（存在即用）> 仓根 `.data/bili_cookies.json` 依次取池（`BILI_CREDENTIALS_FILE` 仅对搜索/下载生效） |
 | `--sample-size N` | 喂给大模型看样的样本条数，默认 20 |
 | `--max-candidates N` | 最多采纳的候选改写词数，默认 5 |
 | `--no-cookie` | 不使用任何凭证（公开接口匿名搜索，结果可能更少） |

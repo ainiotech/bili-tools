@@ -19,17 +19,42 @@
 
 ## 安装（三步）
 
-要求 Python 3.10+。先克隆本仓库，进入目录，建虚拟环境并安装：
+要求 Python 3.10+：克隆仓库 → 建虚拟环境 → 安装依赖。按你的终端选一整段，**整段复制**执行：
+
+Git Bash / macOS / Linux：
 
 ```bash
 git clone https://github.com/ainiotech/bili-tools.git
 cd bili-tools
 python -m venv .venv
-source .venv/bin/activate        # Windows PowerShell 用 .\.venv\Scripts\Activate.ps1；CMD 用 .venv\Scripts\activate.bat
+source .venv/bin/activate
 pip install -e .
+cp .env.example .env
 ```
 
-装好后 `python -m bili_tools.*` 命令在**任何目录**都能跑。不想安装也行，未安装时命令前需要临时指定代码位置，且**必须在仓库根目录**：Git Bash / macOS / Linux 用 `PYTHONPATH=src python -m ...`；Windows PowerShell 用 `$env:PYTHONPATH="src"; python -m ...`；Windows CMD 用 `set PYTHONPATH=src&& python -m ...`。
+Windows PowerShell：
+
+```powershell
+git clone https://github.com/ainiotech/bili-tools.git
+cd bili-tools
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e .
+Copy-Item .env.example .env
+```
+
+Windows CMD：
+
+```bat
+git clone https://github.com/ainiotech/bili-tools.git
+cd bili-tools
+python -m venv .venv
+.venv\Scripts\activate.bat
+pip install -e .
+copy .env.example .env
+```
+
+装好后 `python -m bili_tools.*` 命令在**任何目录**都能跑。不想安装也行，未安装时命令前需要临时指定代码位置，且**必须在仓库根目录**：Git Bash / macOS / Linux 用 `PYTHONPATH=src python -m bili_tools.search --help`；Windows PowerShell 用 `$env:PYTHONPATH="src"; python -m bili_tools.search --help`；Windows CMD 用 `set PYTHONPATH=src&& python -m bili_tools.search --help`。
 
 验证装没装好：`python -m bili_tools.search --help` 能打印参数表即成功。
 
@@ -45,6 +70,8 @@ python -m bili_tools.credit_farm --check              # 逐号在线校验（免
 二维码双通道出码：**字符二维码**直接打印在终端里，手机对着屏幕扫（Git Bash / Windows Terminal / 常见 Unix 终端，深色浅色主题都行）；**图片二维码**存为 `.data/qrcode_mybili_<第几张>.png`（文件名带张序，每张码一个独立文件，以命令输出里打印的路径为准），任何能看图的界面都能扫——在 Agent 聊天界面里跑的，让 Agent 把这张图展示给你扫。每张码约 3 分钟有效，超时自动换新码，最多 3 张；三张都没成就重跑同一条命令。
 
 号名（`mybili`）随便起；以后号过期，重复第一条命令同名扫码即可更新。完整小白版步骤（为什么扫、扫哪个、在哪确认、失败怎么办）见 [docs/SETUP.md](docs/SETUP.md) 第 1 节。
+
+> 取号路径的小差异：扫码写入和转写（transcript）、扫码（credit_farm）命令读的固定是**仓根** `.data/bili_cookies.json`；但**搜索/下载**两条命令会先看命令运行目录下有没有 `.data/bili_cookies.json`（有就优先用），没有才回退仓根。在任意目录跑命令又要求全家用同一个号池时，统一在仓库根目录执行，或显式传 `--credentials-file`（搜索/下载）/`--cookie-file`（转写）。
 
 ## 快速上手（三条命令）
 
@@ -64,7 +91,7 @@ python -m bili_tools.transcript BV1DEMO0000x
 
 ## 配置（重要：不配也能用，但只有免费档）
 
-复制仓根 `.env.example` 为 `.env`，按需填 key。**不配大模型 key 的后果必须知道**：逐字稿只有视频自带 CC 字幕的能免费转，没字幕的视频转不了，校对稿也不会经过大模型校对（校对稿=原稿）；搜索、下载不受影响，照常免费。**配了 `NEWAPI_KEY` 就必须同时配 `NEWAPI_BASE`**（网关地址通常以 `/v1` 结尾；留空会打到代码默认的本机网关地址，公网用户等于白配）。**逐项说明与新手引导步骤见 [docs/SETUP.md](docs/SETUP.md)**；把工具箱装给别人的 Agent 时，让它读主入口 skill `skills/bilibili/SKILL.md` 的「安装与自检」「第一次使用先做配置检查」两节，它会带着用户补。
+复制仓根 `.env.example` 为 `.env`，按需填 key。**不配大模型 key 的后果必须知道**：逐字稿只有视频自带 CC 字幕的能免费转，没字幕的视频转不了，校对稿也不会经过大模型校对（校对稿=原稿）；搜索、下载不受影响，照常免费。**配了 `NEWAPI_KEY` 就必须同时配 `NEWAPI_BASE`**（网关地址通常以 `/v1` 结尾）：只配 key 时付费级照样装配发起调用——识别打到代码默认的本机地址（几乎必然连不上），校对打到 OpenAI 官方地址（key 若恰在那边有效会**真实计费**）；`--check` 的红灯只是提示不拦运行，确认零费用要靠 `--free-only`。另注意：文本环节（校对/选词）任意 OpenAI 兼容网关都行，**听音识别有额外音频兼容要求且公开网关未经本项目验证**，别把「配好网关」当成「没字幕一定能转」。**逐项说明与新手引导步骤见 [docs/SETUP.md](docs/SETUP.md) 第 2 节**；把工具箱装给别人的 Agent 时，让它读主入口 skill `skills/bilibili/SKILL.md` 的「安装与自检」「第一次使用先做配置检查」两节，它会带着用户补。
 
 关键变量一览（都可选，留空 = 对应能力如实降级）：
 

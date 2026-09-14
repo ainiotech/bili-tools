@@ -16,9 +16,9 @@ description: bili-tools（B站工具箱）成员之一。把 B 站视频单个/�
 ## 前提
 
 - 引擎已安装：`pip install -e .` 装好后命令在**任何目录**可跑；未安装时须在**仓库根目录**临时指定代码位置——Git Bash / macOS / Linux：`PYTHONPATH=src python -m bili_tools.transcript ...`；Windows PowerShell：`$env:PYTHONPATH="src"; python -m ...`；Windows CMD：`set PYTHONPATH=src&& python -m ...`。装没装好可用 `python -m bili_tools.transcript --help` 验证（能打印参数表即在）。缺依赖（如 httpx）会退出码 3 并给中文提示，不会甩裸 traceback。
-- 仓根 `.env` 决定哪些路线可走（`cp .env.example .env` 后按需填；缺什么会怎样见「成本」表和主入口 skill 的配置引导）。大模型听音识别配 `NEWAPI_KEY` 时**必须同时配 `NEWAPI_BASE`**（留空会打到代码默认的本机网关 `http://127.0.0.1:3000/v1`，公网用户等于白配，详见 SETUP.md 第 2 节）。
+- 仓根 `.env` 决定哪些路线可走（`cp .env.example .env` 后按需填；缺什么会怎样见「成本」表和主入口 skill 的配置引导）。注意：付费级**只凭 `NEWAPI_KEY` 存在就装配**，`NEWAPI_BASE` 留空不会禁用它们，只会让请求打到代码默认地址（识别→本机 `http://127.0.0.1:3000/v1`、校对→`https://api.openai.com/v1`，后者若接受你的 key 会真实计费），`--check` 红灯只是提示不拦运行——配了 key 必须同时配 base，零费用唯一保证是 `--free-only`。另：听音识别对网关有超出文本兼容的音频要求（音频以 `data:audio/*` 放 `image_url` 块、需网关转 Gemini inline_data），公开托管网关未经本项目端到端验证，详见 SETUP 第 2 节。
 - 没字幕的视频走识别时需要 ffmpeg 切片长音频：系统 PATH 里有即可，或 `.env` 里 `BILI_TRANSCRIBE_FFMPEG` 指定其路径。
-- 凭证：工具自己按顺序取——`--cookie-file` 指定的池 > 仓根 `.data/bili_cookies.json` 凭证池轮转取号 > 环境变量 `BILI_COOKIE`/`BILIBILI_COOKIE` > 未登录（会打印风控警告）。**命令与日志里永远不出现 cookie 明文。**
+- 凭证：工具自己按顺序取——`--cookie-file` 指定的池 > 仓根 `.data/bili_cookies.json` 凭证池轮转取号（固定仓根，**不**像搜索/下载那样先看运行目录）> 环境变量 `BILI_COOKIE`/`BILIBILI_COOKIE` > 未登录（会打印风控警告）。**命令与日志里永远不出现 cookie 明文。**
 
 ## 怎么调
 
@@ -71,9 +71,9 @@ python -m bili_tools.transcript --batch list.txt
 | 路线（stdout 人话名） | 触发条件 | 费用 |
 | --- | --- | --- |
 | CC 字幕 | 视频自带字幕轨时优先 | **免费**（需要有效登录凭证，匿名基本拿不到字幕轨） |
-| 大模型听音识别 | 没字幕时的第二条路 | **付费**，约几分钱/条 |
+| 大模型听音识别 | 没字幕时的第二条路（要求网关支持本项目的音频载荷，见 SETUP 第 2 节——`--check` 绿灯≠此级可用） | **付费**，约几分钱/条 |
 | 硅基流动识别 | 大模型听音识别不可用时的替代方案 | 服务商免费额度内不花钱；但每条命令的汇总输出按保守口径标「付费=是」——**费用转述以命令输出为准，宁多报不少报** |
-| 大模型校对 | 转写完成后对稿 | **付费**（小额，`.env` 配了 `NEWAPI_KEY`+`NEWAPI_BASE` 才跑；`--free-only` 连它也不装配） |
+| 大模型校对 | 转写完成后对稿 | **付费**（小额，`.env` 配了 `NEWAPI_KEY` 即装配运行、base 留空时打到 OpenAI 官方地址——key 若有效照常计费；`--free-only` 连它也不装配） |
 
 - 默认 `auto` 路线下，没字幕的视频会自动走到大模型听音识别——**这就是要花钱的那一步**。成本提示**只在对应付费级真装配时**（`.env` 里配了对应 key）才会在开跑前打出来；一个付费级都没装配时，命令会如实说「无 CC 字幕的视频会失败，不会产生费用」，不会虚惊一场。拿到结果后，汇总里每个视频明写「付费=是（…）」或「付费=否」。动手前先向用户确认费用。
 - `--channel cc` **不等于零费用**：它只保证「CC 字幕获取」这一步免费，配了 `NEWAPI_KEY` 时大模型校对同样已装配，拿到字幕后仍会产生付费调用。唯一保证零费用的档是 `--free-only`（识别、硅基、校对一律不装配）。
@@ -98,7 +98,7 @@ stdout 末尾有逐条汇总，全部用人话名（CC 字幕 / 大模型听音�
 
 出现以下任一情况，交付时必须向用户明说「这一步没有大模型参与」及质量影响，不许当正常结果悄悄交付：
 
-1. 校对稿与原稿相同（`corrected_equals_raw` 为 true 且 `correction_skipped` 为 true；stdout 汇总有「降级：大模型校对未跑（纠错稿=原稿，这一步没有大模型参与）」行）——通常是没配 `NEWAPI_KEY`+`NEWAPI_BASE`，稿子里的错别字没人校对；
+1. 校对稿与原稿相同（`corrected_equals_raw` 为 true；`correction_skipped` 为 true 表示校对没装配，stdout 汇总有「降级：大模型校对未跑（纠错稿=原稿，这一步没有大模型参与）」行）——通常是没配 `NEWAPI_KEY`；配了 key 但地址/模型名不对时调用会失败、稿子同样回落原文（日志有「大模型校对失败」记录），两种情况都是稿子里的错别字没人校对；
 2. 没字幕的视频本该走大模型听音识别、实际改走了硅基流动识别或如实失败（`degraded` 为 true；stdout「降级：…」后的人话原因串可直接转述给用户）；
 3. 用户主动加了 `--free-only` 时，校对稿=原稿属预期，一句话带过即可。
 

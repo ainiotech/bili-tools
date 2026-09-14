@@ -35,14 +35,39 @@ python -m bili_tools.search --help
 
 能打印参数表 → 已安装，跳到配置检查。Windows 上 Python 命令通常是 `python`，macOS/Linux 上可能是 `python3`。
 
-**第 2 步：不在就装。** 先问用户仓库有没有克隆到本地（项目特征：目录下有 `pyproject.toml` 和 `skills/`）。没有则带用户克隆：
+**第 2 步：不在就装。** 先问用户仓库有没有克隆到本地（项目特征：目录下有 `pyproject.toml` 和 `skills/`）。没有则按用户终端选对应一段，**整段复制**带用户执行：
+
+Git Bash / macOS / Linux：
 
 ```bash
 git clone https://github.com/ainiotech/bili-tools.git
 cd bili-tools
 python -m venv .venv
-source .venv/bin/activate    # PowerShell: .\.venv\Scripts\Activate.ps1 ; CMD: .venv\Scripts\activate.bat
+source .venv/bin/activate
 pip install -e .
+cp .env.example .env
+```
+
+Windows PowerShell：
+
+```powershell
+git clone https://github.com/ainiotech/bili-tools.git
+cd bili-tools
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e .
+Copy-Item .env.example .env
+```
+
+Windows CMD：
+
+```bat
+git clone https://github.com/ainiotech/bili-tools.git
+cd bili-tools
+python -m venv .venv
+.venv\Scripts\activate.bat
+pip install -e .
+copy .env.example .env
 ```
 
 **第 3 步：装完复跑第 1 步的命令确认。** 仍然失败时不要硬跑任务：缺依赖的报错是中文提示 + 退出码 3，照提示重装依赖；命令找不到 `bili_tools` 模块则说明没装或没激活虚拟环境。
@@ -59,16 +84,16 @@ python -m bili_tools.transcript --check
 
 自检会报告：本地凭证池里有几个号、每个号在线是否有效、**大模型网关是否可达**（配了 `NEWAPI_KEY` 才会探测；只有网关应答正常才给绿灯，key 被拒/网关异常/不可达都会亮红并打出实际使用的地址）、每一级转写能力（CC 字幕 / 大模型听音识别 / 硅基流动识别 / 大模型校对）当前可用还是不可用。
 
-**第 2 步：对照下表，缺什么补什么。** 所有可选配置都在**仓根** `.env` 文件里（没有就 `cp .env.example .env` 复制一份再填）。**每一项留空会怎样，必须如实告诉用户，禁止把低质量结果当满配结果交付：**
+**第 2 步：对照下表，缺什么补什么。** 所有可选配置都在**仓根** `.env` 文件里（没有就复制 `.env.example` 改名为 `.env`——Git Bash `cp .env.example .env`、PowerShell `Copy-Item .env.example .env`、CMD `copy .env.example .env`，或资源管理器里复制后改名，再填）。**每一项留空会怎样，必须如实告诉用户，禁止把低质量结果当满配结果交付：**
 
 | 缺的配置 | 影响（必须原样讲给用户） |
 | --- | --- |
-| 大模型网关 key（`NEWAPI_KEY` + `NEWAPI_BASE`，**两个必须一起配**） | **不配置它，只有自带 CC 字幕的视频能免费转写**；没字幕的视频转不了（如实失败）；逐字稿校对不会跑，纠错稿=原稿（这一步没有大模型参与，文字里的错没人校对）；搜索的智能选词也不会跑，永远用你的原词搜。只配 key 不配 base 等于没配：识别请求会打到代码默认的本机网关地址，`--check` 会亮红 |
+| 大模型网关（`NEWAPI_KEY` + `NEWAPI_BASE`，**两个要一起配**） | **两个都不配**：只有自带 CC 字幕的视频能免费转写；没字幕的视频转不了（如实失败）；逐字稿校对不会跑，纠错稿=原稿（这一步没有大模型参与，文字里的错没人校对）；搜索的智能选词也不会跑，永远用你的原词搜。**只配了 `NEWAPI_KEY` 而 `NEWAPI_BASE` 留空**：付费级照样装配、照样发起调用——听音识别打到代码默认的本机地址（公网用户几乎连不上）、校对打到 OpenAI 官方地址（key 若恰好在那边有效会**真实计费**）；`--check` 对此只亮红提示，**不阻止正式运行**。所以配了 key 必须同时配 base；要真正零费用只能 `--free-only` |
 | 备用识别 key（`SILICONFLOW_API_KEY`） | 大模型听音识别不可用时少一个免费替代方案；只影响没字幕视频，有字幕的视频不受影响 |
 | 扫码入池的 B 站号（凭证池为空） | 以未登录状态调用，B 站的防异常访问拦截（错误码 -352/-412）很容易把搜索、字幕、下载打断，结果时好时坏；字幕轨基本拿不到，等于逐字稿能力大面积不可用 |
 | ffmpeg（系统未装且 `BILI_TRANSCRIBE_FFMPEG` 未配） | 没字幕的长音频无法切片转码，识别通道不可用；下载合音频格式时保留原始格式（能用但不一定是你要的格式） |
 
-网关怎么配（任意 OpenAI 兼容服务商都行，含注册地址、控制台建 key、`NEWAPI_BASE` 通常以 `/v1` 结尾、模型名要填网关实际提供的名字）逐步照抄见 `docs/SETUP.md` 第 2 节。
+网关怎么配：文本环节（**校对/智能选词**）任意 OpenAI 兼容网关都行，`docs/SETUP.md` 第 2 节以硅基流动为例给了可整段照抄的注册、建 key、`NEWAPI_BASE`（通常以 `/v1` 结尾）、真实模型名配置。**听音识别（无字幕视频的音频转写）另有额外兼容要求**——本项目的音频以 `data:audio/*` 放在 `image_url` 载荷块里发送，要求网关把它转成 Gemini `inline_data` 真实送进音频模型，**普通文本兼容的网关不保证支持**；且 `--check` 的 `GET /models` 绿灯只代表地址/key 可达，**不等于该模型支持音频或整条听音链可用**。截至本版无任何公开托管网关经本项目端到端验证听音识别，SETUP 第 2 节已如实标注验证边界（推荐路线是先配 `SILICONFLOW_API_KEY` 走硅基原生识别、或自建 NewAPI 接 Gemini 后端）。
 
 如果 `.env` 里一个大模型 key 都没有，先停下来，用普通语言解释清楚再给选择。**解释「key」时不要用术语堆砌，参考这段话：**
 
@@ -77,8 +102,8 @@ python -m bili_tools.transcript --check
 然后让用户三选一（用户已经给了明确任务并同意花钱时，不必重复问）：
 
 1. **什么都不配**：照常能用搜索和下载，逐字稿只限「自带 CC 字幕」的视频且免费；没字幕的视频会如实告诉你转不了。
-2. **配大模型网关**：没字幕的视频也能转（约几分钱一条），校对稿有大模型校对。
-3. **网关 + 备用识别都配（推荐）**：再加一个免费额度的替代识别方案，一条路走不通还有另一条。
+2. **配大模型网关**：校对稿有大模型校对（文本环节任何 OpenAI 兼容网关都可用，按 SETUP 第 2 节照抄即可）；没字幕视频能否走听音识别取决于网关的音频兼容（额外条件见 SETUP 第 2 节，未验证的网关不要向用户承诺「一定能转」）。
+3. **网关 + 备用识别都配（推荐）**：再加一个走原生语音接口的免费额度识别方案（`SILICONFLOW_API_KEY`，不依赖网关音频兼容），没字幕视频的识别更有把握。
 
 **第 3 步：引导把自己的 B 站号扫码入池（自检发现池是空的或号过期时必做）：**
 
@@ -97,6 +122,7 @@ python -m bili_tools.credit_farm --login-one mybili
 其他要点：
 
 - 同名 `--login-one` = 更新已有号；起新号名 = 加一个新号；池文件不存在会自动创建。
+- 取号路径差异：转写（transcript）与扫码（credit_farm）固定读写**仓根** `.data/bili_cookies.json`；搜索/下载会**优先用命令运行目录下的 `.data/` 池**（存在即优先），没有才回退仓根——跨目录跑又要求全家用同一个池时，统一在仓根执行或显式传 `--credentials-file`（搜索/下载）/`--cookie-file`（转写）。
 - 扫码这个动作只能用户本人做（手机扫码 + 手机点确认），不要代扫、不要催。
 - 扫完跑 `python -m bili_tools.credit_farm --check` 确认「在线校验=通过」。
 
@@ -183,8 +209,8 @@ python -m bili_tools.credit_farm --login-one mybili
 | 关键词搜索、粉丝数补齐 | **免费**（B 站公开接口；智能选词环节 `.env` 配了 `NEWAPI_KEY`+`NEWAPI_BASE` 才有一笔小额判定调用，未配置则跳过并如实报告） |
 | 视频/音频下载 | **免费** |
 | 逐字稿：CC 字幕 | **免费**（视频自带字幕轨时优先走这条；需要有效登录凭证） |
-| 逐字稿：没字幕走大模型听音识别 | **付费**，约几分钱/条；动手前必须向用户确认 |
-| 逐字稿：备用识别方案（硅基流动识别） | 额度内不花钱，但汇总输出按保守口径标「付费=是」——**以命令输出里的标注为准** |
+| 逐字稿：没字幕走大模型听音识别 | **付费**，约几分钱/条；动手前必须向用户确认。注意此级要求网关支持本项目的音频载荷（见 SETUP 第 2 节；`--check` 绿灯≠此级可用） |
+| 逐字稿：备用识别方案（硅基流动识别） | 走硅基原生语音接口（不依赖上面网关的音频兼容）；额度内不花钱，但汇总输出按保守口径标「付费=是」——**以命令输出里的标注为准** |
 | 逐字稿：大模型校对 | **付费**（小额，配了 `NEWAPI_KEY` 才跑；`--free-only` 连它也不装配） |
 
 - **给用户的是结论与费用预估，不是命令输出的复读**。转写命令的 stdout 已经用人话标注（「通道=大模型听音识别｜付费=是（大模型听音识别、大模型校对）」、成本提示、降级行）——这些是给 Agent 看的原料；向用户交付时翻成一句结论：「这 3 条里有字幕的 2 条免费，1 条走了识别，大约几分钱」。**逐行粘贴 stdout 属于不合格交付。**
