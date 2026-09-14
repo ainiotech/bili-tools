@@ -443,7 +443,9 @@ def test_auto_channel_gemini_failure_degrades_to_siliconflow() -> None:
     assert asr.calls == 1
     assert out.path == "siliconflow_degraded"
     assert out.degraded is True
-    assert "Gemini 转写失败" in out.degraded_reason
+    assert "大模型听音识别失败" in out.degraded_reason
+    # 降级原因是要给用户看的：不出现内部通道名
+    assert "Gemini" not in out.degraded_reason
     assert out.result.has_timeline is False
     assert out.result.raw_text == FAKE_ASR_TEXT
     assert out.result.corrected_text == out.result.raw_text
@@ -465,6 +467,8 @@ def test_auto_channel_without_gemini_client_marks_degraded() -> None:
     assert out.path == "siliconflow_degraded"
     assert out.degraded is True
     assert "NEWAPI_KEY" in out.degraded_reason
+    assert "大模型听音识别未装配" in out.degraded_reason
+    assert "Gemini" not in out.degraded_reason
 
 
 def test_explicit_siliconflow_channel_is_not_degradation() -> None:
@@ -498,7 +502,10 @@ def test_asr_unconfigured_fails_with_clear_error() -> None:
     )
 
     assert out.path == "failed"
-    assert "ASR 未配置" in (out.result.error or "")
+    assert "识别出口未配置" in (out.result.error or "")
+    # 报错文案说人话：不出现内部通道名 / 内部缩写
+    for internal in ("ASR", "Gemini"):
+        assert internal not in (out.result.error or "")
 
 
 def test_download_failure_is_reported() -> None:
@@ -1008,15 +1015,26 @@ def test_write_artifacts_falls_back_to_raw_when_corrected_missing(tmp_path: Path
 
 def test_paid_flag_and_marks() -> None:
     assert cli._paid_flag({"path": "cc"}) == "否"
-    # _paid_flag 返回标记本体；「是（…）」外壳由汇总行加
-    assert cli._paid_flag({"path": "gemini"}) == "转写通道=gemini"
-    assert cli._paid_flag({"path": "gemini_empty"}) == "转写通道=gemini_empty"
-    assert cli._paid_flag({"path": "siliconflow_degraded"}) == "转写通道=siliconflow_degraded"
-    # 走了 LLM 纠错也算付费
+    # 上屏用的人话标记（「是（…）」外壳由汇总行加）
+    assert cli._paid_flag({"path": "gemini"}) == "大模型听音识别"
+    assert cli._paid_flag({"path": "gemini_empty"}) == "大模型听音识别"
+    assert cli._paid_flag({"path": "siliconflow_degraded"}) == "硅基流动识别"
+    # 走了大模型校对也算付费
     assert cli._paid_flag(
         {"path": "cc", "corrected_text": "x", "correction_skipped": False}
-    ) == "LLM纠错"
+    ) == "大模型校对"
     assert cli._paid_marks({"path": "cc", "corrected_text": "x", "correction_skipped": True}) == []
+    # 边界：产物 JSON 的 paid 字段仍写内部口径（文档按字段值写），只有上屏换人话
+    assert cli._paid_marks(
+        {"path": "siliconflow_degraded", "corrected_text": "x", "correction_skipped": False}
+    ) == ["转写通道=siliconflow_degraded", "LLM纠错"]
+    assert cli._display_mark("转写通道=gemini") == "大模型听音识别"
+    assert cli._display_mark("LLM纠错") == "大模型校对"
+    # 汇总行与 --check 共用同一套人话标签
+    assert cli._channel_label({"path": "siliconflow_asr"}) == "硅基流动识别"
+    assert cli._channel_label({"source": "cc_subtitle"}) == "CC 字幕"
+    assert cli._channel_label({"path": "failed"}) == "失败"
+    assert cli._channel_label({"path": "没有映射的路径"}) == "未知"
 
 
 def test_degradation_notes_report_skipped_correction() -> None:
@@ -1026,15 +1044,15 @@ def test_degradation_notes_report_skipped_correction() -> None:
         "raw_text": "原稿",
         "correction_skipped": True,
         "degraded": True,
-        "degraded_reason": "Gemini 转写未装配（缺 NEWAPI_KEY 或装配失败）",
+        "degraded_reason": "大模型听音识别未装配（缺 NEWAPI_KEY 或装配失败）",
     }
     notes = cli._degradation_notes(result, free_only=False)
     assert len(notes) == 2
     assert any("NEWAPI_KEY" in note for note in notes)
-    assert any("LLM 纠错未跑" in note for note in notes)
-    # 免费档：纠错跳过属预期，只保留其它降级说明
+    assert any("大模型校对未跑" in note for note in notes)
+    # 免费档：校对跳过属预期，只保留其它降级说明
     assert cli._degradation_notes(result, free_only=True) == [notes[0]]
-    # 失败条目不再重复报纠错跳过
+    # 失败条目不再重复报校对跳过
     failed = dict(result, status="failed", degraded=False, degraded_reason="")
     assert cli._degradation_notes(failed, free_only=False) == []
 
@@ -1054,7 +1072,7 @@ def test_print_summary_returns_nonzero_when_any_failed(
             "video_id": BV2,
             "status": "failed",
             "path": "failed",
-            "error": "无 CC 字幕且 ASR 未配置",
+            "error": "无 CC 字幕，且识别出口未配置",
             "correction_skipped": True,
         },
     ]
@@ -1062,10 +1080,49 @@ def test_print_summary_returns_nonzero_when_any_failed(
     out = capsys.readouterr().out
     assert code == 1
     assert "=== 完成：1/2 成功 ===" in out
-    assert f"[1/2] {BV}｜状态=completed｜通道=cc｜付费=否" in out
-    assert "错误：无 CC 字幕且 ASR 未配置" in out
-    assert "LLM 纠错未跑" in out
+    assert f"[1/2] {BV}｜状态=completed｜通道=CC 字幕｜付费=否" in out
+    assert f"[2/2] {BV2}｜状态=failed｜通道=失败" in out
+    assert "错误：无 CC 字幕，且识别出口未配置" in out
+    assert "大模型校对未跑" in out
     assert "产物：a.txt" in out
+
+
+def test_print_summary_uses_human_channel_labels(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """汇总行说人话：内部通道名不出现在 stdout（产物 JSON 里的字段值照旧）。"""
+    bv_sf = "BV1zz411c7mF"
+    bv_fail = "BV1ww411c7mG"
+    results = [
+        {"video_id": BV, "status": "completed", "path": "cc", "raw_text": "稿"},
+        {"video_id": BV2, "status": "completed", "path": "gemini", "raw_text": "稿"},
+        {
+            "video_id": bv_sf,
+            "status": "completed",
+            "path": "siliconflow_degraded",
+            "raw_text": "稿",
+            "corrected_text": "稿",
+            "correction_skipped": False,
+        },
+        {
+            "video_id": bv_fail,
+            "status": "failed",
+            "path": "failed",
+            "error": "无 CC 字幕，且识别出口未配置",
+        },
+    ]
+    cli._print_summary(results, {}, free_only=False)
+    out = capsys.readouterr().out
+
+    assert f"{BV}｜状态=completed｜通道=CC 字幕" in out
+    assert f"{BV2}｜状态=completed｜通道=大模型听音识别" in out
+    assert f"{bv_sf}｜状态=completed｜通道=硅基流动识别" in out
+    assert f"{bv_fail}｜状态=failed｜通道=失败" in out
+    # 付费标记同样说人话（产物 JSON 的 paid 字段才是内部口径）
+    assert "付费=是（大模型听音识别）" in out
+    assert "付费=是（硅基流动识别、大模型校对）" in out
+    for internal in ("gemini", "siliconflow", "llm_correction", "LLM纠错"):
+        assert internal not in out
 
 
 def test_print_summary_hides_empty_artifact_paths(
@@ -1078,7 +1135,7 @@ def test_print_summary_hides_empty_artifact_paths(
             "video_id": BV2,
             "status": "failed",
             "path": "failed",
-            "error": "无 CC 字幕且 ASR 未配置",
+            "error": "无 CC 字幕，且识别出口未配置",
         },
     ]
     written = {
@@ -1117,7 +1174,7 @@ def test_main_single_video_free_only_end_to_end(
     out = capsys.readouterr().out
 
     assert code == 0
-    assert f"[1/1] {BV}｜状态=completed｜通道=cc｜付费=否" in out
+    assert f"[1/1] {BV}｜状态=completed｜通道=CC 字幕｜付费=否" in out
     assert "--free-only 只走 CC 字幕" in out
     # 免费档不该出现成本提示
     assert "成本提示" not in out
@@ -1144,8 +1201,11 @@ def test_main_auto_channel_without_keys_fails_honestly(
     assert "约几分钱" not in out
     assert "不会产生费用" in out
     assert f"｜付费=否" in out
-    assert "错误：无 CC 字幕且 ASR 未配置" in out
+    assert "错误：无 CC 字幕，且识别出口未配置" in out
     assert "产物：无（本条没产出稿件" in out
+    # 汇总里不出现内部通道名 / 内部缩写（产物 JSON 的字段值另说）
+    for internal in ("gemini", "siliconflow", "ASR"):
+        assert internal not in out
     doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
     assert doc["status"] == "failed"
 

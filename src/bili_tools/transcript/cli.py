@@ -372,7 +372,7 @@ def _build_download_fn(adapter: Any) -> Any:
         create_download_fn = load_download_factory()
         return create_download_fn(adapter)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("音频下载器装配失败（ASR 路径将不可用）: %s", exc)
+        logger.warning("音频下载器装配失败（识别路径将不可用）: %s", exc)
         return None
 
 
@@ -381,9 +381,9 @@ def _build_asr_client() -> Any:
     try:
         return SiliconflowASR()
     except ASRError as exc:
-        logger.warning("硅基 ASR 未配置（缺 SILICONFLOW_API_KEY）: %s", exc)
+        logger.warning("硅基流动识别未配置（缺 SILICONFLOW_API_KEY）: %s", exc)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("硅基 ASR 装配异常: %s", exc)
+        logger.warning("硅基流动识别装配异常: %s", exc)
     return None
 
 
@@ -393,15 +393,17 @@ def _build_gemini_client() -> Any:
         api_key = _env("NEWAPI_KEY")
         if not api_key:
             logger.warning(
-                "Gemini 转写未装配：缺 NEWAPI_KEY（跳过该级；无 CC 的视频将"
-                "降级硅基 ASR，无句级时间轴）"
+                "大模型听音识别未装配：缺 NEWAPI_KEY（跳过该级；无 CC 字幕的视频"
+                "将降级硅基流动识别，无句级时间轴）"
             )
             return None
         client = GeminiASR(api_key=api_key, base_url=_env("NEWAPI_BASE"))
-        logger.info("Gemini 转写客户端已装配（付费级，失败自动降级硅基 ASR）")
+        logger.info(
+            "大模型听音识别客户端已装配（付费级，失败自动降级硅基流动识别）"
+        )
         return client
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Gemini 转写客户端装配异常（跳过该级）: %s", exc)
+        logger.warning("大模型听音识别客户端装配异常（跳过该级）: %s", exc)
         return None
 
 
@@ -409,7 +411,7 @@ def _build_llm_callable() -> Any:
     """装配 LLM 纠错 callable。缺 NEWAPI_KEY 返回 None（转写照旧，不中断）。"""
     api_key = _env("NEWAPI_KEY")
     if not api_key:
-        logger.warning("LLM 纠错未配置：缺 NEWAPI_KEY（corrected=raw，不中断）")
+        logger.warning("大模型校对未配置：缺 NEWAPI_KEY（纠错稿=原稿，不中断转写）")
         return None
     try:
         client = LLMClient(
@@ -419,9 +421,9 @@ def _build_llm_callable() -> Any:
         )
         return client.chat_completion
     except LLMError as exc:
-        logger.warning("LLM 纠错客户端创建失败: %s", exc)
+        logger.warning("大模型校对客户端创建失败: %s", exc)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("LLM 纠错装配异常: %s", exc)
+        logger.warning("大模型校对装配异常: %s", exc)
     return None
 
 
@@ -565,8 +567,37 @@ def write_artifacts(
     return written
 
 
+# 内部转写路径 -> 上屏人话标签（产物 JSON 里的 path/source/status 取值一律不动，
+# 这里只影响 stdout/stderr/日志里给人看的字符串）
+_PATH_LABELS = {
+    "cc": "CC 字幕",
+    "cc_subtitle": "CC 字幕",
+    "gemini": "大模型听音识别",
+    "gemini_empty": "大模型听音识别",
+    "siliconflow": "硅基流动识别",
+    "siliconflow_asr": "硅基流动识别",
+    "siliconflow_degraded": "硅基流动识别",
+    "failed": "失败",
+}
+
+
+def _channel_label(result: dict[str, Any]) -> str:
+    """把结果里的内部通道名换成人话标签（仅上屏用）。"""
+    raw = str(result.get("path") or result.get("source") or "")
+    label = _PATH_LABELS.get(raw)
+    if label is None:
+        if raw:
+            logger.debug("人话标签表里没有这个转写路径（上屏按未知处理）: %s", raw)
+        return "未知"
+    return label
+
+
 def _paid_marks(result: dict[str, Any]) -> list[str]:
-    """该视频走了哪些付费出口（含 LLM 纠错）。"""
+    """该视频走了哪些付费出口（含大模型校对）。
+
+    写进产物 JSON（``paid`` 字段）的值保持内部口径不动，供文档与调用方按
+    字段值识别；上屏文案走 ``_paid_flag``。
+    """
     marks: list[str] = []
     if str(result.get("path", "")) in PAID_PATHS:
         marks.append(f"转写通道={result.get('path')}")
@@ -575,16 +606,25 @@ def _paid_marks(result: dict[str, Any]) -> list[str]:
     return marks
 
 
+def _display_mark(mark: str) -> str:
+    """付费标记的人话化：``转写通道=<内部名>`` 换成级别名，LLM纠错 -> 大模型校对。"""
+    if mark.startswith("转写通道="):
+        return _PATH_LABELS.get(mark.split("=", 1)[1], "未知")
+    if mark == "LLM纠错":
+        return "大模型校对"
+    return mark
+
+
 def _paid_flag(result: dict[str, Any]) -> str:
-    """标注该视频是否走了付费通道（含 LLM 纠错）。"""
-    marks = _paid_marks(result)
+    """标注该视频是否走了付费通道（上屏人话；产物 JSON 走 ``_paid_marks``）。"""
+    marks = [_display_mark(mark) for mark in _paid_marks(result)]
     return "、".join(marks) if marks else "否"
 
 
 def _degradation_notes(
     result: dict[str, Any], *, free_only: bool
 ) -> list[str]:
-    """该视频的降级说明（降级必报；免费档的纠错跳过属预期，不逐条报）。"""
+    """该视频的降级说明（降级必报；免费档的校对跳过属预期，不逐条报）。"""
     notes: list[str] = []
     degraded_reason = str(result.get("degraded_reason") or "")
     if result.get("degraded") and degraded_reason:
@@ -595,7 +635,7 @@ def _degradation_notes(
         and str(result.get("status")) == "completed"
         and (result.get("raw_text") or "").strip()
     ):
-        notes.append("降级：LLM 纠错未跑（纠错稿=原稿，未做大模型校对）")
+        notes.append("降级：大模型校对未跑（纠错稿=原稿，这一步没有大模型参与）")
     return notes
 
 
@@ -605,17 +645,16 @@ def _print_summary(
     *,
     free_only: bool = False,
 ) -> int:
-    """stdout 汇总：每视频状态 / 所用通道 / 是否付费 / 降级说明 / 产物路径。"""
+    """stdout 汇总：每视频状态 / 所用通道（人话名）/ 是否付费 / 降级说明 / 产物路径。"""
     total = len(results)
     ok = sum(1 for r in results if str(r.get("status")) == "completed")
     _print(f"=== 完成：{ok}/{total} 成功 ===")
     for index, result in enumerate(results, start=1):
         vid = str(result.get("video_id") or "unknown")
         status = result.get("status", "")
-        channel = result.get("path", "") or result.get("source", "")
         paid = _paid_flag(result)
         _print(
-            f"[{index}/{total}] {vid}｜状态={status}｜通道={channel}"
+            f"[{index}/{total}] {vid}｜状态={status}｜通道={_channel_label(result)}"
             f"｜付费={'是（' + paid + '）' if paid != '否' else '否'}"
         )
         if result.get("error"):
@@ -629,7 +668,7 @@ def _print_summary(
             # 失败条目只有空文件，不把三条空路径当产物报给用户
             _print("    产物：无（本条没产出稿件，不列空文件路径）")
     if free_only:
-        _print("说明：--free-only 只走 CC 字幕、不跑 LLM 纠错，纠错稿=原稿属预期。")
+        _print("说明：--free-only 只走 CC 字幕、不跑大模型校对，纠错稿=原稿属预期。")
     return 0 if ok == total else 1
 
 
