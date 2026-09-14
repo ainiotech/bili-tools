@@ -8,12 +8,19 @@
     关键词：  python -m bili_tools.transcript --keyword "关键词" --max-results 5
     自检：    python -m bili_tools.transcript --check
 
-转写链（默认 auto）：CC 字幕 → Gemini → 硅基 ASR 兜底。
-- 成本闸门：auto 通道下无 CC 的视频会走 Gemini 转写（付费，约几分钱/视频），
-  开跑前在 stdout 打成本提示，汇总里每个视频明写「付费=是（…）」；
+转写链（默认 auto）：CC 字幕 → 大模型听音识别 → 硅基流动识别 兜底。
+- 成本闸门：成本提示只在对应付费级真装配时才打——配了 NEWAPI_KEY 的 auto 通道
+  会在开跑前说明无 CC 字幕的视频要走大模型听音识别（付费，约几分钱/视频）；
+  一个付费级都没装配时如实说明「无 CC 字幕的视频会失败、不产生费用」；
+  汇总里每个视频明写「付费=是（…）」；
 - LLM 纠错缺 NEWAPI_KEY 时自动跳过，不中断转写；产物与汇总如实标记
   「纠错稿=原稿」（降级必报，不悄悄交付未经大模型校对的稿子）；
-- ``--free-only`` 是硬零费用档：强制只走 CC，且不装配 Gemini / 硅基 / LLM 纠错；
+- ``--free-only`` 是硬零费用档：强制只走 CC，且不装配大模型听音识别 /
+  硅基流动识别 / 纠错；
+- ``--check`` 额外对用户自己的网关发一个免费 GET 探连通性（不可达时亮红灯并
+  打出实际使用的地址；NEWAPI_BASE 未配置时明确提示默认本机网关），输出一律用
+  人话名，不给用户看内部通道名；
+- 运行期零件缺三方依赖（httpx 等）时按 exit 3 给中文人话提示，不裸 traceback；
 - GPU 烧钱档（AutoDL 等）本仓明令禁用，链路里没有该档。
 
 凭证解析顺序：``--cookie-file`` > 仓根 ``.data/bili_cookies.json`` 凭证池轮询取号
@@ -49,17 +56,26 @@ from ._deps import (
     load_keyword_search,
     load_video_id_parser,
 )
-from .parts.gemini_asr import GeminiASR
-from .parts.llm_client import DEFAULT_BASE_URL as LLM_DEFAULT_BASE_URL
-from .parts.llm_client import DEFAULT_MODEL as LLM_DEFAULT_MODEL
-from .parts.llm_client import LLMClient, LLMError
-from .parts.siliconflow_asr import ASRError, SiliconflowASR
-from .pipeline import (
-    CHANNEL_AUTO,
-    CHANNEL_CC,
-    CHANNEL_SILICONFLOW,
-    transcribe_batch,
-)
+# 运行期零件的模块级 import 全包一层：缺三方依赖（httpx 等）时入口不再裸
+# traceback 炸掉，按 bili-transcript 说明书承诺走 ImportError -> exit 3 中文
+# 人话提示（缺什么由 _require_runtime_parts 在开跑时补报出来）。
+try:
+    from .parts.gemini_asr import DEFAULT_BASE_URL as ASR_DEFAULT_BASE_URL
+    from .parts.gemini_asr import GeminiASR
+    from .parts.llm_client import DEFAULT_BASE_URL as LLM_DEFAULT_BASE_URL
+    from .parts.llm_client import DEFAULT_MODEL as LLM_DEFAULT_MODEL
+    from .parts.llm_client import LLMClient, LLMError
+    from .parts.siliconflow_asr import ASRError, SiliconflowASR
+    from .pipeline import (
+        CHANNEL_AUTO,
+        CHANNEL_CC,
+        CHANNEL_SILICONFLOW,
+        transcribe_batch,
+    )
+except ImportError as exc:  # noqa: BLE001 - 缺依赖不在这里抛，留到运行时给人话
+    _PART_IMPORT_ERROR: ImportError | None = exc
+else:
+    _PART_IMPORT_ERROR = None
 
 logger = logging.getLogger("bili_transcript")
 
@@ -137,6 +153,16 @@ def _configure_logging(verbose: bool) -> None:
     )
 
 
+def _require_runtime_parts() -> None:
+    """开跑前确认运行期零件已装配。
+
+    缺三方依赖（httpx 等）时抛模块级捕获到的 ``ImportError``，由 ``main``
+    转成 exit 3 的中文人话提示——不让用户看到裸 traceback。
+    """
+    if _PART_IMPORT_ERROR is not None:
+        raise _PART_IMPORT_ERROR
+
+
 # ---------------------------------------------------------------------------
 # 参数解析与模式路由
 # ---------------------------------------------------------------------------
@@ -169,8 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--channel", choices=[CHANNEL_AUTO, CHANNEL_CC, CHANNEL_SILICONFLOW],
         default=CHANNEL_AUTO,
-        help="转写通道：auto=CC→Gemini→硅基 兜底链（默认）；cc=只走 CC 字幕；"
-             "siliconflow=直接硅基 ASR",
+        help="转写通道：auto=CC 字幕→大模型听音识别→硅基流动 逐级尝试（默认）；"
+             "cc=只走 CC 字幕；siliconflow=直接走硅基流动识别",
     )
     parser.add_argument(
         "--concurrency", type=int, default=DEFAULT_CONCURRENCY,
@@ -178,11 +204,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--free-only", action="store_true",
-        help="零费用档：强制只走 CC 字幕，不装配 Gemini/硅基/LLM 纠错",
+        help="零费用档：强制只走 CC 字幕，不装配大模型听音识别/硅基流动/大模型校对",
     )
     parser.add_argument(
         "--check", action="store_true",
-        help="自检：报告凭证池号数与在线有效性、各转写级可用性（只调免费 B 站 API）",
+        help="自检：凭证池号数/在线有效性、大模型网关连通性、各转写级可用性"
+             "（只调免费接口，不产生费用）",
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="DEBUG 级日志")
     return parser
@@ -595,8 +622,12 @@ def _print_summary(
             _print(f"    错误：{result.get('error')}")
         for note in _degradation_notes(result, free_only=free_only):
             _print(f"    {note}")
-        for path in written.get(vid, []):
-            _print(f"    产物：{path}")
+        if str(status) == "completed":
+            for path in written.get(vid, []):
+                _print(f"    产物：{path}")
+        else:
+            # 失败条目只有空文件，不把三条空路径当产物报给用户
+            _print("    产物：无（本条没产出稿件，不列空文件路径）")
     if free_only:
         _print("说明：--free-only 只走 CC 字幕、不跑 LLM 纠错，纠错稿=原稿属预期。")
     return 0 if ok == total else 1
@@ -636,32 +667,161 @@ async def _probe_cookie(cookie: str, *, timeout: float = 10.0) -> dict[str, Any]
     return {"ok": True, "uname": data.get("uname", "")}
 
 
+# 网关连通性探测：一个免费 GET（OpenAI 兼容网关的 /models 不产生计费），
+# 超时压短，只回答「地址通不通、key 认不认」两个问题。
+GATEWAY_PROBE_PATH = "/models"
+GATEWAY_PROBE_TIMEOUT = 5.0
+
+
 def check_levels() -> dict[str, dict[str, Any]]:
-    """报告各转写级的配置可用性（不发起任何网络/付费调用）。"""
+    """报告各转写级的配置可用性（不发起任何网络/付费调用）。
+
+    ``label`` 是上屏给用户看的人话名（内部通道名不上屏）；``available`` 只
+    反映「key 配没配」，网关连通性由 ``check_credentials`` 的探测结果覆盖。
+    """
+    newapi_key = bool(_env("NEWAPI_KEY"))
+    siliconflow_key = bool(_env("SILICONFLOW_API_KEY"))
     return {
-        "cc": {"available": True, "paid": False, "detail": "CC 字幕（免费，需要有效 cookie 抗风控）"},
+        "cc": {
+            "label": "CC 字幕",
+            "available": True,
+            "paid": False,
+            "detail": "CC 字幕（免费，需要有效 cookie 抗风控）",
+        },
         "gemini": {
-            "available": bool(_env("NEWAPI_KEY")),
+            "label": "大模型听音识别",
+            "available": newapi_key,
             "paid": True,
-            "detail": "NEWAPI_KEY " + ("已配置" if _env("NEWAPI_KEY") else "缺失，该级将跳过"),
+            "detail": "NEWAPI_KEY " + ("已配置" if newapi_key else "缺失，该级将跳过"),
         },
         "siliconflow": {
-            "available": bool(_env("SILICONFLOW_API_KEY")),
+            "label": "硅基流动识别",
+            "available": siliconflow_key,
             "paid": True,
             "detail": "SILICONFLOW_API_KEY "
-            + ("已配置" if _env("SILICONFLOW_API_KEY") else "缺失，兜底级不可用"),
+            + ("已配置" if siliconflow_key else "缺失，兜底级不可用"),
         },
         "llm_correction": {
-            "available": bool(_env("NEWAPI_KEY")),
+            "label": "大模型校对",
+            "available": newapi_key,
             "paid": True,
-            "detail": "LLM 纠错（NEWAPI_KEY）"
-            + ("已配置" if _env("NEWAPI_KEY") else "缺失，纠错稿=原稿"),
+            "detail": "NEWAPI_KEY " + ("已配置" if newapi_key else "缺失，纠错稿=原稿"),
         },
     }
 
 
+async def _probe_gateway(
+    base_url: str, api_key: str, *, timeout: float = GATEWAY_PROBE_TIMEOUT
+) -> dict[str, Any]:
+    """探测用户自己的大模型网关是否可达（免费 GET ``<base>/models``）。
+
+    拿到 HTTP 响应即算可达：401/403 记「网关可达但 key 被拒绝」，5xx 记
+    「网关可达但服务异常」；连接错误/超时如实记不可达。key 只进请求头，
+    不落日志、不进输出。
+    """
+    import httpx
+
+    url = f"{base_url.rstrip('/')}{GATEWAY_PROBE_PATH}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(
+                url, headers={"Authorization": f"Bearer {api_key}"}
+            )
+    except Exception as exc:  # noqa: BLE001 - 探测失败如实汇报，不外抛
+        return {
+            "reachable": False,
+            "status": None,
+            "reason": f"连接失败（{type(exc).__name__}: {exc}）",
+        }
+    status = response.status_code
+    if status == 200:
+        return {"reachable": True, "status": status, "reason": "HTTP 200"}
+    if status in (401, 403):
+        return {
+            "reachable": True,
+            "status": status,
+            "reason": f"HTTP {status}（网关可达，但 key 被拒绝，请核对 NEWAPI_KEY）",
+        }
+    if status >= 500:
+        return {
+            "reachable": True,
+            "status": status,
+            "reason": f"HTTP {status}（网关可达但服务异常）",
+        }
+    return {"reachable": True, "status": status, "reason": f"HTTP {status}"}
+
+
+async def _check_gateway() -> dict[str, Any]:
+    """大模型网关的当前落点与连通性（未配置 NEWAPI_KEY 时不发任何请求）。"""
+    api_key = _env("NEWAPI_KEY")
+    configured_base = _env("NEWAPI_BASE")
+    gateway: dict[str, Any] = {
+        "configured": bool(api_key),
+        "base_configured": bool(configured_base),
+        # NEWAPI_BASE 未配置时，大模型听音识别实际落到默认本机网关
+        "base": configured_base or ASR_DEFAULT_BASE_URL,
+        "reachable": False,
+        "status": None,
+        "reason": "未探测（缺 NEWAPI_KEY）",
+    }
+    if not api_key:
+        return gateway
+    gateway.update(await _probe_gateway(gateway["base"], api_key))
+    return gateway
+
+
+def _print_gateway_report(gateway: dict[str, Any]) -> None:
+    """打印网关落点与探测结论（不可达时给出实际地址，方便用户改 .env）。"""
+    if not gateway["configured"]:
+        _print("大模型网关连通性：未探测（缺 NEWAPI_KEY，用不到网关）")
+        return
+    source = (
+        "NEWAPI_BASE 已配置"
+        if gateway["base_configured"]
+        else "NEWAPI_BASE 未配置，用的是默认值"
+    )
+    verdict = "可达" if gateway["reachable"] else "不可达"
+    _print(
+        f"大模型网关连通性（免费 GET {GATEWAY_PROBE_PATH}，"
+        f"超时 {GATEWAY_PROBE_TIMEOUT:.0f}s）："
+    )
+    _print(f"  - 探测地址：{gateway['base']}（{source}）")
+    _print(f"  - 探测结果：{verdict}（{gateway['reason']}）")
+    if not gateway["base_configured"]:
+        _print(
+            f"提示：NEWAPI_BASE 未配置，当前用默认本机网关 {ASR_DEFAULT_BASE_URL}"
+            "——公网用户请在 .env 配 NEWAPI_BASE 填自己的网关地址（详见 SETUP.md；"
+            "大模型听音识别按这个地址走）。"
+        )
+
+
+def _gateway_level_state(name: str, gateway: dict[str, Any]) -> tuple[str, str]:
+    """把网关探测结果并成该级的人话状态（不可达/地址不对一律红灯）。"""
+    if not gateway["configured"]:
+        return "不可用", "缺 NEWAPI_KEY，该级跳过"
+    if name == "llm_correction" and not gateway["base_configured"]:
+        return (
+            "不可用",
+            f"NEWAPI_BASE 未配置：校对请求会打到 {LLM_DEFAULT_BASE_URL}"
+            "（不是你自己的网关）——请在 .env 配 NEWAPI_BASE 填自己的网关地址"
+            "（详见 SETUP.md）",
+        )
+    if not gateway["reachable"]:
+        return (
+            "不可用",
+            f"网关不可达：当前使用的地址是 {gateway['base']}"
+            f"（{gateway['reason']}）——请核对 .env 里的 NEWAPI_BASE（详见 SETUP.md）",
+        )
+    return "可用", f"网关可达：{gateway['base']}"
+
+
 async def check_credentials(args: argparse.Namespace) -> int:
-    """--check 自检：凭证池号数/有效性 + 各转写级可用性。只调免费 B 站 API。"""
+    """--check 自检：凭证池号数/有效性 + 网关连通性 + 各转写级可用性。
+
+    只调免费接口——B 站 nav（验号）与大模型网关一个 GET（探地址），不发任何
+    付费转写调用。探测目标永远是「用户自己的网关」：不可达时如实亮红灯，并把
+    实际使用的地址打出来供用户定位。
+    """
     cookie_path, farm = _load_farm(args.cookie_file)
     _print("=== B站逐字稿自检 ===")
     _print(f"凭证池文件：{cookie_path}（{'存在' if cookie_path.is_file() else '不存在'}）")
@@ -684,6 +844,9 @@ async def check_credentials(args: argparse.Namespace) -> int:
         else:
             _print(f"  - {item['name']}｜池内状态={item['status']}｜在线校验=失败（{probe['reason']}）")
 
+    gateway = await _check_gateway()
+    _print_gateway_report(gateway)
+
     _print("转写级可用性：")
     for name, level in check_levels().items():
         tag = "付费" if level["paid"] else "免费"
@@ -694,7 +857,9 @@ async def check_credentials(args: argparse.Namespace) -> int:
             # 真实可用性取决于池内是否有在线凭证
             state = "可用" if online > 0 else "受限（无在线凭证，大概率拿不到字幕轨）"
             detail = f"CC 字幕；当前池在线凭证 {online}/{probed}"
-        _print(f"  - {name}（{tag}）：{state}｜{detail}")
+        elif name in ("gemini", "llm_correction"):
+            state, detail = _gateway_level_state(name, gateway)
+        _print(f"  - {level['label']}（{tag}）：{state}｜{detail}")
 
     if status["count"] == 0:
         _print("提示：池内无凭证，转写将以匿名方式调用，B 站风控会大概率拦截。")
@@ -702,7 +867,10 @@ async def check_credentials(args: argparse.Namespace) -> int:
         _print("提示：池内凭证在线校验全部失败，请让用户重新扫码补号（cookie 失效）。")
     else:
         _print(f"提示：{online}/{status['count']} 个凭证在线可用。")
-    _print("说明：链路封顶 CC / Gemini / 硅基 ASR；GPU 烧钱档（AutoDL 等）本仓禁用，未装配。")
+    _print(
+        "说明：链路封顶 CC 字幕 / 大模型听音识别 / 硅基流动识别；"
+        "GPU 烧钱档（AutoDL 等）本仓禁用，未装配。"
+    )
     return 0
 
 
@@ -711,21 +879,59 @@ async def check_credentials(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _print_cost_notice(channel: str) -> None:
-    """开跑前的成本提示（付费档先说清楚，再花钱）。"""
-    if channel == CHANNEL_SILICONFLOW:
+def _paid_levels_ready() -> tuple[bool, bool]:
+    """付费级是否已装配：``(大模型听音识别, 硅基流动识别)``。
+
+    判据与 ``_build_gemini_client`` / ``_build_asr_client`` / ``check_levels``
+    一致（只看对应 key 配没配），用于避免给未装配的级打「会花钱」的误导提示。
+    """
+    return bool(_env("NEWAPI_KEY")), bool(_env("SILICONFLOW_API_KEY"))
+
+
+def _print_cost_notice(
+    channel: str, *, gemini_ready: bool, siliconflow_ready: bool
+) -> None:
+    """开跑前的成本提示：只报真装配了的付费级，未装配的如实说会失败。"""
+    if channel == CHANNEL_CC:
         _print(
-            "成本提示：--channel siliconflow 直接走硅基 ASR（走额度，不跑 CC/Gemini）"
+            "提示：--channel cc 只走 CC 字幕（免费）；拿不到字幕的视频会如实失败，"
+            "不会产生费用。"
+        )
+        return
+    if channel == CHANNEL_SILICONFLOW:
+        if siliconflow_ready:
+            _print(
+                "成本提示：--channel siliconflow 直接走硅基流动识别"
+                "（走额度，不跑 CC 字幕/大模型听音识别）"
+            )
+        else:
+            _print(
+                "提示：--channel siliconflow，但未配置 SILICONFLOW_API_KEY"
+                "——硅基流动识别没装配，转写会如实失败（不会产生费用）。"
+            )
+        return
+    if gemini_ready:
+        _print(
+            "成本提示：auto 通道下无 CC 字幕的视频会走大模型听音识别"
+            "（付费，约几分钱/视频）；要零费用请加 --free-only"
+        )
+        return
+    if siliconflow_ready:
+        _print(
+            "提示：未配置 NEWAPI_KEY，大模型听音识别没装配；无 CC 字幕的视频会"
+            "改走硅基流动识别（走额度，不免费）；要零费用请加 --free-only"
         )
         return
     _print(
-        "成本提示：auto 通道下无 CC 字幕的视频会走 Gemini 转写"
-        "（付费，约几分钱/视频）；要零费用请加 --free-only"
+        "提示：大模型听音识别与硅基流动识别都没装配（缺 NEWAPI_KEY 与"
+        "SILICONFLOW_API_KEY）——无 CC 字幕的视频会如实失败，不会产生费用；"
+        "要转写请先按 SETUP.md 配好网关或硅基 key。"
     )
 
 
 async def _run_async(args: argparse.Namespace) -> int:
     """按模式执行：check 自检或转写主流程。"""
+    _require_runtime_parts()  # 缺三方依赖：这里抛 ImportError，由 main 转 exit 3
     mode = select_mode(args)
     if mode == "check":
         return await check_credentials(args)
@@ -749,7 +955,10 @@ async def _run_async(args: argparse.Namespace) -> int:
     if args.free_only:
         _print("模式：--free-only（只走 CC 字幕，零费用）")
     else:
-        _print_cost_notice(channel)
+        gemini_ready, siliconflow_ready = _paid_levels_ready()
+        _print_cost_notice(
+            channel, gemini_ready=gemini_ready, siliconflow_ready=siliconflow_ready
+        )
     results = await transcribe_videos(video_ids, cookie, args)
     written = write_artifacts(args.out, results)
     _print(f"产物目录：{Path(args.out).resolve()}")
@@ -763,16 +972,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     3 环境缺依赖（如仓内模块导入失败、pip 依赖没装）/ 130 用户中断。
     """
     _configure_console_encoding()
-    args = build_parser().parse_args(argv)
-    _configure_logging(args.verbose)
     try:
+        # 缺三方依赖（如 httpx）时先给 exit 3 人话提示：参数表本身也要用到
+        # 运行期零件里的通道常量，不能等 build_parser 撞 NameError 裸崩。
+        _require_runtime_parts()
+        args = build_parser().parse_args(argv)
+        _configure_logging(args.verbose)
         return asyncio.run(_run_async(args))
     except ValueError as exc:
         print(f"参数错误：{exc}", file=sys.stderr)
         return 2
     except ImportError as exc:
         print(f"环境缺依赖：{exc}", file=sys.stderr)
-        print("提示：请在仓根执行 pip install -e . 装齐依赖后重试。", file=sys.stderr)
+        print(
+            "提示：请先在项目根目录完成安装（pip install -e .），"
+            "或安装缺失的包后重试。",
+            file=sys.stderr,
+        )
         return 3
     except KeyboardInterrupt:
         return 130
