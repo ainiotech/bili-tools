@@ -6,11 +6,14 @@ yt-dlp 用假模块注入 ``sys.modules``，ffmpeg 用 monkeypatch 替身。
 
 from __future__ import annotations
 
+import logging
 import sys
 import types
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from bili_tools.download import bilibili_download, cli, downloader
 from bili_tools.download.downloader import (
@@ -298,19 +301,22 @@ def test_download_audio_direct_permanent_failure_is_terminal(tmp_path: Path, mon
     assert "永久失败" in (result.error or "")
 
 
-def test_download_audio_direct_html_interstitial_falls_back(tmp_path: Path, monkeypatch):
+def test_download_audio_direct_html_interstitial_falls_back(tmp_path: Path, monkeypatch, caplog):
     """200 但返回网页（风控拦截页）不能被当成功，要能降级 yt-dlp。"""
     fake_downloader_fails(monkeypatch)
 
-    with fake_stream(monkeypatch, [b"<html>risk</html>"], content_type="text/html"):
-        result = downloader_mod_run_direct(tmp_path, fake_adapter())
+    with caplog.at_level(logging.DEBUG, logger="bili_tools.download.downloader"):
+        with fake_stream(monkeypatch, [b"<html>risk</html>"], content_type="text/html"):
+            result = downloader_mod_run_direct(tmp_path, fake_adapter())
 
     assert result.success is False
-    assert "fake-ytdlp-failure" in (result.error or "")  # 确实降级到了备胎路径
+    assert "下载失败" in (result.error or "")  # 用户侧是人话
+    assert "fake-ytdlp-failure" not in (result.error or "")  # 英文原文不糊到用户脸上
+    assert "fake-ytdlp-failure" in caplog.text  # 确实降级到了备胎路径（原文在 DEBUG 日志里）
     assert not list(tmp_path.glob("*.m4a"))  # 拦截页内容没被当音频写盘
 
 
-def fake_downloader_fails(monkeypatch) -> None:
+def fake_downloader_fails(monkeypatch, message: str = "fake-ytdlp-failure") -> None:
     """把假 yt-dlp 塞进 sys.modules，并让它在下载时报错（防真网络）。"""
     class _YDL:
         def __init__(self, opts: dict[str, Any]) -> None:
@@ -323,7 +329,7 @@ def fake_downloader_fails(monkeypatch) -> None:
             return None
 
         def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
-            raise RuntimeError("fake-ytdlp-failure")
+            raise RuntimeError(message)
 
     module = types.ModuleType("yt_dlp")
     module.YoutubeDL = _YDL  # type: ignore[attr-defined]
@@ -378,7 +384,8 @@ def test_download_audio_fallback_missing_ytdlp_reports_clear_error(tmp_path: Pat
     result = run(download_audio("BV1xx411c7mD", tmp_path))
 
     assert result.success is False
-    assert "yt-dlp" in (result.error or "")
+    assert "yt-dlp" in (result.error or "")  # 缺哪个组件要说清
+    assert "pip install -e ." in (result.error or "")  # 并给可执行的修复命令
 
 
 def test_download_video_writes_file(tmp_path: Path, monkeypatch):
@@ -596,3 +603,177 @@ def test_cli_no_cookie_skips_credential_lookup(monkeypatch):
 
     assert cli.main(["BV1xx411c7mD", "--no-cookie"]) == 0
     assert called["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 报错转译 / 缺依赖口径 / 日志格式
+# ---------------------------------------------------------------------------
+
+# M7 冷启动预演里新手会看到的 yt-dlp 原文（无效 BV）
+_YTDLP_INVALID_ID_RAW = (
+    "ERROR: 1zzzzzzzzz: An extractor error has occurred. (caused by KeyError('bvid')); "
+    "please report this issue on https://github.com/yt-dlp/yt-dlp/issues"
+)
+
+
+def test_humanize_error_maps_invalid_bvid_to_plain_chinese():
+    human = downloader.humanize_download_error(f"DownloadError: {_YTDLP_INVALID_ID_RAW}")
+
+    assert human == "这不是有效的 B 站视频编号或链接（BV 号或完整 URL），请检查后重试"
+    assert "yt-dlp" not in human and "KeyError" not in human  # 不再让人去 yt-dlp 报 bug
+
+
+def test_humanize_error_distinguishes_network_and_risk_control():
+    network = downloader.humanize_download_error(
+        "DownloadError: ERROR: Unable to download webpage: <urlopen error timed out>"
+    )
+    risk = downloader.humanize_download_error(
+        "DownloadError: ERROR: [BiliBili] BV1xx: Unable to download webpage: "
+        "HTTP Error 412: Precondition Failed"
+    )
+
+    assert "网络" in network
+    assert "风控" in risk
+    assert network != risk
+
+
+def test_humanize_error_unknown_case_stays_chinese():
+    human = downloader.humanize_download_error("DownloadError: something nobody has seen")
+
+    assert "下载失败" in human
+    assert "DownloadError" not in human  # 不回吐英文原文
+
+
+def test_download_video_invalid_id_reports_human_message(tmp_path: Path, monkeypatch, caplog):
+    """无效 BV：用户看到人话，英文原文降级进 DEBUG 日志（排障信息不丢）。"""
+    fake_downloader_fails(monkeypatch, _YTDLP_INVALID_ID_RAW)
+
+    with caplog.at_level(logging.DEBUG, logger="bili_tools.download.downloader"):
+        result = run(download_video("1zzzzzzzzz", tmp_path))
+
+    assert result.success is False
+    assert "这不是有效的 B 站视频编号或链接" in (result.error or "")
+    assert "yt-dlp" not in (result.error or "")
+    assert "please report this issue" not in (result.error or "")
+    assert "KeyError('bvid')" in caplog.text  # 原文在 DEBUG 日志里
+
+
+def test_download_audio_without_aiohttp_raises_chinese_importerror(tmp_path: Path, monkeypatch):
+    """缺 aiohttp：不当成下载失败吞掉，抛中文 ImportError（CLI 统一转 exit 3）。"""
+    monkeypatch.setattr(downloader, "aiohttp", None)
+
+    async def _url_provider(bvid: str) -> DownloadTarget:
+        return DownloadTarget(url="https://example.invalid/a.m4a", headers={}, duration=10.0)
+
+    with pytest.raises(ImportError) as excinfo:
+        run(
+            download_audio(
+                "https://www.bilibili.com/video/BV1xx411c7mD", tmp_path, url_provider=_url_provider
+            )
+        )
+
+    assert "aiohttp" in str(excinfo.value)
+
+
+def test_cli_missing_dependency_exit_3_with_chinese_hint(tmp_path: Path, monkeypatch, capsys):
+    async def fake_download_to_dir(*args, **kwargs):
+        raise ImportError("No module named 'aiohttp'")
+
+    monkeypatch.setattr(cli, "download_to_dir", fake_download_to_dir)
+    monkeypatch.setattr(cli, "_acquire_cookie", lambda credentials_file: "")
+
+    code = cli.main(["BV1xx411c7mD", "-o", str(tmp_path)])
+    err = capsys.readouterr().err
+
+    assert code == 3  # 环境缺依赖的退出码（与 transcript 一致）
+    assert "组件缺失" in err
+    assert "pip install -e ." in err
+
+
+def test_cli_no_cookie_hint_is_directly_runnable(tmp_path: Path, monkeypatch, capsys):
+    async def fake_download_to_dir(video, output_dir, **kwargs):
+        return VideoDownloadResult(success=True, local_path=Path("x.mp4"), file_size_bytes=1)
+
+    monkeypatch.setattr(cli, "download_to_dir", fake_download_to_dir)
+    monkeypatch.setattr(cli, "_acquire_cookie", lambda credentials_file: "")
+
+    assert cli.main(["BV1xx411c7mD", "-o", str(tmp_path)]) == 0
+    err = capsys.readouterr().err
+
+    # 提示必须是可直接敲的完整命令（无 console_scripts，缺 python -m 就是 command not found）
+    assert "python -m bili_tools.credit_farm --login-one" in err
+
+
+def test_cli_log_format_is_uniform_across_clis():
+    """四个 CLI 的用户可见日志格式一致：时间戳 + 级别 + 消息。"""
+    from bili_tools.credit_farm import __main__ as credit_farm_cli
+    from bili_tools.search import cli as search_cli
+
+    assert cli.LOG_FORMAT == search_cli.LOG_FORMAT == credit_farm_cli.LOG_FORMAT
+    assert cli.LOG_FORMAT == "%(asctime)s [%(levelname)s] %(message)s"
+
+
+def test_cli_invalid_bv_reports_human_message(tmp_path: Path, monkeypatch, capsys):
+    """M7 复现场景：无效 BV 时命令行只给人话，不再直出 yt-dlp 英文原文。"""
+    def fake_run_yt_dlp(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError(_YTDLP_INVALID_ID_RAW)
+
+    monkeypatch.setattr(downloader, "_run_yt_dlp", fake_run_yt_dlp)
+    monkeypatch.setattr(cli, "_acquire_cookie", lambda credentials_file: "")
+
+    code = cli.main(["1zzzzzzzzz", "-o", str(tmp_path)])
+    captured = capsys.readouterr()
+
+    assert code == 1  # 下载失败（不是环境缺依赖）
+    assert "这不是有效的 B 站视频编号或链接（BV 号或完整 URL），请检查后重试" in captured.err
+    assert "yt-dlp" not in captured.err and "please report this issue" not in captured.err
+
+
+def test_cli_missing_aiohttp_on_audio_path_exit_3(tmp_path: Path, monkeypatch, capsys):
+    """缺 aiohttp 时跑 --audio-only（要走直链适配器）：中文提示 + exit 3，不抛裸栈。"""
+    def fake_create_adapter(cookie: str) -> Any:
+        raise ImportError("No module named 'aiohttp'")
+
+    monkeypatch.setattr(bilibili_download, "create_bilibili_adapter", fake_create_adapter)
+    monkeypatch.setattr(cli, "_acquire_cookie", lambda credentials_file: "")
+
+    code = cli.main(["BV1xx411c7mD", "--audio-only", "-o", str(tmp_path)])
+    err = capsys.readouterr().err
+
+    assert code == 3
+    assert "组件缺失" in err and "pip install -e ." in err
+
+
+def test_ytdlp_own_stderr_output_goes_to_debug(tmp_path: Path, monkeypatch, caplog):
+    """yt-dlp 自己往 stderr 打的行（ERROR: ...）也要降 DEBUG，别让用户看到英文。"""
+    captured: dict[str, Any] = {}
+
+    class _YDL:
+        def __init__(self, opts: dict[str, Any]) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> "_YDL":
+            return self
+
+        def __exit__(self, *exc_info: Any) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+            captured["logger"] = self.opts.get("logger")
+            raise RuntimeError(_YTDLP_INVALID_ID_RAW)
+
+    module = types.ModuleType("yt_dlp")
+    module.YoutubeDL = _YDL  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "yt_dlp", module)
+
+    run(download_video("1zzzzzzzzz", tmp_path))
+
+    relay = captured["logger"]  # yt-dlp 的输出出口已接上（不接就会直写 stderr）
+    assert relay is not None
+
+    with caplog.at_level(logging.DEBUG, logger="bili_tools.download.downloader"):
+        relay.error("ERROR: Unsupported URL: https://www.bilibili.com/video/1zzzzzzzzz")
+
+    record = caplog.records[-1]
+    assert record.levelno == logging.DEBUG  # 原文只落 DEBUG
+    assert "ERROR: Unsupported URL" in record.getMessage()

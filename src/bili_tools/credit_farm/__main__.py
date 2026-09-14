@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -30,6 +31,10 @@ from .qrcode_login import (
     render_qr_terminal,
 )
 from .store import upsert_cookie
+
+# 用户可见日志统一格式：时间戳 + 级别 + 消息
+# （search / download / credit_farm / transcript 四个 CLI 用同一个串）
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 
 
 def _configure_console_encoding() -> None:
@@ -136,8 +141,8 @@ async def _check(args: argparse.Namespace) -> int:
 
     if status["count"] == 0:
         _print(
-            "提示：池里还没有账号。跑 --login-one <号名> 用自己的手机扫码，"
-            "把自己的 B 站号加进来。"
+            "提示：池里还没有账号。跑 python -m bili_tools.credit_farm "
+            "--login-one <号名> 用自己的手机扫码，把自己的 B 站号加进来。"
         )
     elif online == 0:
         _print("提示：所有账号在线校验都失败，cookie 可能已过期，请重新扫码补号：")
@@ -220,13 +225,14 @@ async def _login_one(args: argparse.Namespace) -> int:
         + ("新增条目" if outcome == "created" else "更新条目")
         + "）。"
     )
-    _print("提示：跑 --check 可确认「在线校验=通过」。")
+    _print("提示：跑 python -m bili_tools.credit_farm --check 可确认「在线校验=通过」。")
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """命令行入口。"""
     _configure_console_encoding()
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     parser = build_parser()
     args = parser.parse_args(argv)
 
