@@ -12,6 +12,8 @@
 - 成本闸门：成本提示只在对应付费级真装配时才打——配了 NEWAPI_KEY 的 auto 通道
   会在开跑前说明无 CC 字幕的视频要走大模型听音识别（付费，约几分钱/视频）；
   一个付费级都没装配时如实说明「无 CC 字幕的视频会失败、不产生费用」；
+  ``--channel cc`` 只保证 CC 字幕「获取」免费——配了 NEWAPI_KEY 时大模型校对
+  照常装配、拿到字幕后仍会产生付费调用，零费用须用 ``--free-only``；
   汇总里每个视频明写「付费=是（…）」；
 - LLM 纠错缺 NEWAPI_KEY 时自动跳过，不中断转写；产物与汇总如实标记
   「纠错稿=原稿」（降级必报，不悄悄交付未经大模型校对的稿子）；
@@ -787,11 +789,19 @@ async def _probe_gateway(
             "status": status,
             "reason": f"HTTP {status}（网关可达但服务异常）",
         }
-    return {"reachable": True, "status": status, "reason": f"HTTP {status}"}
+    return {
+        "reachable": True,
+        "status": status,
+        "reason": f"HTTP {status}（网关可达，但探测未返回成功，请核对 NEWAPI_BASE 路径）",
+    }
 
 
 async def _check_gateway() -> dict[str, Any]:
-    """大模型网关的当前落点与连通性（未配置 NEWAPI_KEY 时不发任何请求）。"""
+    """大模型网关的当前落点与连通性探测（未配置 NEWAPI_KEY 时不发任何请求）。
+
+    返回值含 reachable / status / reason：可达性由 ``_gateway_level_state``
+    按 HTTP 成功状态（2xx）判定该级绿还是红，key 被拒与服务异常不算可用。
+    """
     api_key = _env("NEWAPI_KEY")
     configured_base = _env("NEWAPI_BASE")
     gateway: dict[str, Any] = {
@@ -819,7 +829,13 @@ def _print_gateway_report(gateway: dict[str, Any]) -> None:
         if gateway["base_configured"]
         else "NEWAPI_BASE 未配置，用的是默认值"
     )
-    verdict = "可达" if gateway["reachable"] else "不可达"
+    status = gateway.get("status")
+    if not gateway["reachable"]:
+        verdict = "不可达"
+    elif isinstance(status, int) and 200 <= status < 300:
+        verdict = "可达"
+    else:
+        verdict = "可达但应答异常（该级不算可用）"
     _print(
         f"大模型网关连通性（免费 GET {GATEWAY_PROBE_PATH}，"
         f"超时 {GATEWAY_PROBE_TIMEOUT:.0f}s）："
@@ -835,7 +851,11 @@ def _print_gateway_report(gateway: dict[str, Any]) -> None:
 
 
 def _gateway_level_state(name: str, gateway: dict[str, Any]) -> tuple[str, str]:
-    """把网关探测结果并成该级的人话状态（不可达/地址不对一律红灯）。"""
+    """把网关探测结果并成该级的人话状态（只有 2xx 成功应答才给绿灯）。
+
+    「可达」只说明链路通了：401/403 是 key 被网关拒绝、5xx 是网关服务异常、
+    其余非 2xx 是应答异常——一律红灯，并带上实际使用的地址与探测原因。
+    """
     if not gateway["configured"]:
         return "不可用", "缺 NEWAPI_KEY，该级跳过"
     if name == "llm_correction" and not gateway["base_configured"]:
@@ -851,15 +871,24 @@ def _gateway_level_state(name: str, gateway: dict[str, Any]) -> tuple[str, str]:
             f"网关不可达：当前使用的地址是 {gateway['base']}"
             f"（{gateway['reason']}）——请核对 .env 里的 NEWAPI_BASE（详见 SETUP.md）",
         )
-    return "可用", f"网关可达：{gateway['base']}"
+    status = gateway.get("status")
+    if not (isinstance(status, int) and 200 <= status < 300):
+        return (
+            "不可用",
+            f"网关应答异常：当前使用的地址是 {gateway['base']}"
+            f"（{gateway['reason']}）——请按上面的原因核对 .env"
+            "（NEWAPI_KEY / NEWAPI_BASE，详见 SETUP.md）",
+        )
+    return "可用", f"网关应答正常：{gateway['base']}（{gateway['reason']}）"
 
 
 async def check_credentials(args: argparse.Namespace) -> int:
     """--check 自检：凭证池号数/有效性 + 网关连通性 + 各转写级可用性。
 
     只调免费接口——B 站 nav（验号）与大模型网关一个 GET（探地址），不发任何
-    付费转写调用。探测目标永远是「用户自己的网关」：不可达时如实亮红灯，并把
-    实际使用的地址打出来供用户定位。
+    付费转写调用。探测目标永远是「用户自己的网关」：只有 2xx 成功应答才算可用；
+    不可达、key 被拒（401/403）、服务异常（5xx）一律红灯，并把实际使用的地址
+    打出来供用户定位。
     """
     cookie_path, farm = _load_farm(args.cookie_file)
     _print("=== B站逐字稿自检 ===")
@@ -930,12 +959,26 @@ def _paid_levels_ready() -> tuple[bool, bool]:
 def _print_cost_notice(
     channel: str, *, gemini_ready: bool, siliconflow_ready: bool
 ) -> None:
-    """开跑前的成本提示：只报真装配了的付费级，未装配的如实说会失败。"""
+    """开跑前的成本提示：只报真装配了的付费级，未装配的如实说会失败。
+
+    口径注意：CC 字幕的「获取」免费，不等于 ``--channel cc`` 整条链免费——
+    配了 NEWAPI_KEY 时大模型校对同样已装配（两级共用这把 key），CC 成功路径
+    拿到字幕后仍会产生付费调用。唯一保证零费用的是 ``--free-only``
+    （校对与识别一律不装配）。
+    """
     if channel == CHANNEL_CC:
-        _print(
-            "提示：--channel cc 只走 CC 字幕（免费）；拿不到字幕的视频会如实失败，"
-            "不会产生费用。"
-        )
+        if gemini_ready:
+            _print(
+                "成本提示：--channel cc 的 CC 字幕获取免费；但已配置 NEWAPI_KEY，"
+                "拿到字幕后仍会走大模型校对（付费调用）。要零费用请加 --free-only"
+                "（免费档连校对也不装配，纠错稿=原稿）。"
+            )
+        else:
+            _print(
+                "提示：--channel cc 只走 CC 字幕（免费），且未配置 NEWAPI_KEY——"
+                "大模型校对没装配（纠错稿=原稿）；拿不到字幕的视频会如实失败，"
+                "不会产生费用。"
+            )
         return
     if channel == CHANNEL_SILICONFLOW:
         if siliconflow_ready:

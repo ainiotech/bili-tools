@@ -963,10 +963,17 @@ def test_cost_notice_only_when_paid_level_assembled(
     out = capsys.readouterr().out
     assert "成本提示" in out and "约几分钱" in out
 
-    # 显式 --channel cc（没加 --free-only）：免费档，不打付费提示
+    # 显式 --channel cc 且配了 NEWAPI_KEY：CC 获取免费≠整条链免费，
+    # 校对已装配仍会付费——提示必须如实，不许打「不会产生费用」的空头承诺
     cli._print_cost_notice("cc", gemini_ready=True, siliconflow_ready=True)
     out = capsys.readouterr().out
-    assert "只走 CC 字幕" in out and "约几分钱" not in out
+    assert "大模型校对" in out and "付费" in out and "--free-only" in out
+    assert "不会产生费用" not in out
+
+    # --channel cc 且一个 key 都没配：如实零费用，不打付费提示
+    cli._print_cost_notice("cc", gemini_ready=False, siliconflow_ready=False)
+    out = capsys.readouterr().out
+    assert "不会产生费用" in out and "成本提示" not in out
 
     # --channel siliconflow 但没配 key：如实说会失败，不假装能走
     cli._print_cost_notice("siliconflow", gemini_ready=False, siliconflow_ready=False)
@@ -1225,6 +1232,122 @@ def test_main_auto_channel_with_key_prints_cost_notice(
     assert code == 1
     assert "成本提示" in out and "约几分钱" in out
     assert out.index("成本提示") < out.index("=== 完成")
+
+
+def _install_llm_client_spy(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """把 ``cli.LLMClient`` 换成假客户端（真 `_build_llm_callable` 照跑）。
+
+    返回记录列表：每个元素是一次被构造出的 client 的 user_prompt 记录，
+    全程零网络（chat_completion 本地返回固定校对稿）。
+    """
+    clients: list[list[str]] = []
+
+    class _SpyLLMClient:
+        def __init__(
+            self,
+            *,
+            api_key: str = "",
+            base_url: str = "",
+            model: str = "",
+            **_: Any,
+        ) -> None:
+            assert api_key  # 装配前置仍由真实 _build_llm_callable 把守
+            self.prompts: list[str] = []
+            clients.append(self.prompts)
+
+        async def chat_completion(
+            self, system_prompt: str, user_prompt: str, **_: Any
+        ) -> str:
+            self.prompts.append(user_prompt)
+            return f"校对后：{user_prompt}"
+
+    monkeypatch.setattr(cli, "LLMClient", _SpyLLMClient)
+    return clients
+
+
+def test_main_channel_cc_with_key_runs_and_discloses_correction_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1 回归：--channel cc + NEWAPI_KEY——校对契约保留，但成本提示必须如实。
+
+    走真实装配/编排路径（只换 LLMClient 类与适配器替身）：
+    - 开跑前说清「CC 获取免费、大模型校对是付费调用」，不再空头承诺零费用；
+    - mock LLM 真的被调用了一次（校对照跑，不是为规避问题而禁用）；
+    - 汇总明标「付费=是（大模型校对）」，产物 JSON 的 paid 内部值不变。
+    """
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    prompts = _install_llm_client_spy(monkeypatch)
+    subtitle = [
+        FakeSubtitleSegment(0.0, 2.0, "一句话"),
+        FakeSubtitleSegment(2.0, 4.0, "两句话"),
+    ]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    code = cli.main(
+        [BV, "--channel", "cc", "--out", str(tmp_path), "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert sum(len(p) for p in prompts) == 1  # 校对真的跑了
+    assert "成本提示" in out and "大模型校对" in out and "付费" in out
+    assert "不会产生费用" not in out  # 不许再打假的免费承诺
+    assert "--free-only" in out  # 指明唯一能保证零费用的路
+    assert "付费=是（大模型校对）" in out
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["paid"] == ["LLM纠错"]  # JSON 内部口径零改动
+    assert doc["correction_skipped"] is False
+    corrected = (tmp_path / f"{BV}_corrected.txt").read_text(encoding="utf-8")
+    assert corrected == "校对后：一句话\n两句话"
+
+
+def test_main_channel_cc_free_only_never_touches_llm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """对照：同样参数加 --free-only——校对不装配，LLM 零调用，零费用承诺成立。"""
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    prompts = _install_llm_client_spy(monkeypatch)
+    subtitle = [FakeSubtitleSegment(0.0, 2.0, "一句话")]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    code = cli.main(
+        [BV, "--channel", "cc", "--free-only", "--out", str(tmp_path),
+         "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert prompts == []  # LLMClient 一次都没构造（真·零费用档）
+    assert "成本提示" not in out
+    assert "--free-only 只走 CC 字幕" in out
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["paid"] == []
+    assert doc["correction_skipped"] is True
+
+
+def test_main_channel_cc_without_key_stays_free(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--channel cc 且未配 NEWAPI_KEY：校对没装配，如实报零费用（不报付费）。"""
+    prompts = _install_llm_client_spy(monkeypatch)
+    subtitle = [FakeSubtitleSegment(0.0, 2.0, "一句话")]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    code = cli.main(
+        [BV, "--channel", "cc", "--out", str(tmp_path), "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert prompts == []
+    assert "不会产生费用" in out and "成本提示" not in out
+    assert "付费=否" in out
 
 
 def test_main_batch_file_and_bad_lines(
@@ -1573,6 +1696,79 @@ def test_probe_gateway_status_classification(
     result = asyncio.run(cli._probe_gateway("https://gw.example.com/v1", "fake-key"))
     assert result["reachable"] is False and result["status"] is None
     assert "ReadTimeout" in result["reason"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 503])
+def test_check_gateway_reachable_but_not_success_is_red_light(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    """P1 回归：网关可达但应答非 2xx（key 被拒/服务异常）——该级必须红灯。
+
+    走真实 `_probe_gateway`（假 httpx.AsyncClient），钉的是 --check 最终输出：
+    光「可达」不给绿灯，必须带实际地址与被拒/异常原因。
+    """
+    import httpx
+
+    _patch_check_deps(monkeypatch)
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    monkeypatch.setenv("NEWAPI_BASE", "https://gw.example.com/v1")
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: _FakeProbeClient(status_code=status)
+    )
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    # 两个网关级都不许亮绿灯
+    assert "- 大模型听音识别（付费）：不可用" in out
+    assert "- 大模型校对（付费）：不可用" in out
+    assert "（付费）：可用" not in out
+    # 红灯必须带实际地址与原因
+    assert "当前使用的地址是 https://gw.example.com/v1" in out
+    assert f"HTTP {status}" in out
+    if status in (401, 403):
+        assert "key 被拒绝" in out
+    else:
+        assert "服务异常" in out
+    assert "可达但应答异常" in out
+    # key 明文不上屏
+    assert FAKE_NEWAPI_KEY not in out
+
+
+def test_gateway_level_state_judges_by_success_status() -> None:
+    """单元口径：只有 2xx 是绿灯；401/403/5xx/状态缺失一律红灯带地址。"""
+    base = {
+        "configured": True,
+        "base_configured": True,
+        "base": "https://gw.example.com/v1",
+    }
+
+    def _gw(**kw: Any) -> dict[str, Any]:
+        return {**base, "reachable": True, **kw}
+
+    ok = cli._gateway_level_state("gemini", _gw(status=200, reason="HTTP 200"))
+    assert ok[0] == "可用" and "https://gw.example.com/v1" in ok[1]
+
+    for status, reason in (
+        (401, "HTTP 401（网关可达，但 key 被拒绝，请核对 NEWAPI_KEY）"),
+        (403, "HTTP 403（网关可达，但 key 被拒绝，请核对 NEWAPI_KEY）"),
+        (503, "HTTP 503（网关可达但服务异常）"),
+        (404, "HTTP 404（网关可达，但探测未返回成功，请核对 NEWAPI_BASE 路径）"),
+    ):
+        for level in ("gemini", "llm_correction", "siliconflow"):
+            state, detail = cli._gateway_level_state(level, _gw(status=status, reason=reason))
+            assert state == "不可用", (level, status)
+            assert "当前使用的地址是 https://gw.example.com/v1" in detail
+            assert reason in detail
+
+    # 可达但没有成功状态码（异常应答）也不许绿灯
+    state, _ = cli._gateway_level_state("gemini", _gw(status=None, reason="?"))
+    assert state == "不可用"
+    # 2xx 边缘（204）也算成功
+    assert cli._gateway_level_state("gemini", _gw(status=204, reason="HTTP 204"))[0] == "可用"
 
 
 def test_check_offline_when_probe_fails(
