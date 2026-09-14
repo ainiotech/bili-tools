@@ -1,6 +1,6 @@
 ---
 name: bili-search
-description: 按关键词在 B 站（bilibili）站内搜索视频，在本地产出一份视频清单 JSON（标题、BV 号、UP 主及粉丝数、播放量、点赞、发布时间），自带拉黑词预检、短视频与陈旧低播放过滤。当用户说「B站搜视频」「在 B 站找 XX 内容」「按关键词收集 B 站视频」「搜一批 XX 对标视频」，或后续要选标/看时段需要先拿一份清单时使用。
+description: bili-tools（B站工具箱）成员之一。按关键词在 B 站（bilibili）站内搜索视频，在本地产出一份视频清单 JSON（标题、BV 号、UP 主及粉丝数、播放量、点赞、发布时间），自带拉黑词预检、短视频与陈旧低播放过滤。当用户说「B站搜视频」「在 B 站找 XX 内容」「按关键词收集 B 站视频」「搜一批 XX 对标视频」，或后续要选标/看时段需要先拿一份清单时使用。
 ---
 
 # B站关键词搜索（bili-search）
@@ -11,16 +11,14 @@ description: 按关键词在 B 站（bilibili）站内搜索视频，在本地�
 
 **全部在你自己的电脑上跑**：命令是本地 `python -m bili_tools.search ...`，没有服务器、没有远程执行。
 
-大模型选词是可选环节：仓根 `.env` 里配了 `NEWAPI_KEY` + `NEWAPI_BASE` 才启用；未配置或调用失败时**沿用用户原词继续搜索**，不会阻断任务，产物里 `stats.probe_skipped`/`stats.probe_error` 字段如实记录，stderr 会打「降级必报」行。**这一步没有大模型参与时必须告诉用户**：用的是他给的原词，没做智能换词，不许当成正常结果悄悄交付。
+大模型选词是可选环节：仓根 `.env` 里配了 `NEWAPI_KEY` + `NEWAPI_BASE` **两个都有**才启用（只配 key 不配地址也会跳过）；未配置或调用失败时**沿用用户原词继续搜索**，不会阻断任务，产物里 `stats.probe_skipped`/`stats.probe_error` 字段如实记录，stderr 会打「[降级必报]」行。**这一步没有大模型参与时必须告诉用户**：用的是他给的原词，没做智能换词，不许当成正常结果悄悄交付。
 
 ## 前提
 
-- 项目仓库根目录，依赖已装（`pip install -e .`；未装则命令前加 `PYTHONPATH=src`）。
-- 凭证：工具自己按顺序取——环境变量 `BILI_COOKIE` 优先，其次从本地凭证池轮转取一个可用号（`--credentials-file` 可指定池文件，默认在当前目录 `.data/` 下探测），取不到就以未登录状态搜索（结果可能更少、更易被 B 站拦截）。**命令与日志里永远不出现 cookie 明文。**
+- 引擎已安装：`pip install -e .` 装好后命令在**任何目录**可跑；未安装时须在**仓库根目录**临时指定代码位置——Git Bash / macOS / Linux：`PYTHONPATH=src python -m bili_tools.search ...`；Windows PowerShell：`$env:PYTHONPATH="src"; python -m ...`；Windows CMD：`set PYTHONPATH=src&& python -m ...`。装没装好可用 `python -m bili_tools.search --help` 验证（能打印参数表即在）。缺依赖会退出码 3 并给中文提示。
+- 凭证：工具自己按真实优先级取——**进程环境变量** `BILI_COOKIE` > `--credentials-file` > **进程环境变量** `BILI_CREDENTIALS_FILE` > 命令**运行目录**下的 `.data/bili_cookies.json`（存在即优先）> **仓库根目录** `.data/bili_cookies.json`（`--login-one` 扫码默认写这份）。⚠️ **`BILI_COOKIE` / `BILI_CREDENTIALS_FILE` 只认终端导出的进程环境变量，写进仓根 `.env` 对本命令无效**（search 不把 `.env` 注入这些凭证项）；`BILIBILI_COOKIE` 这个旧名 search 也不认。要跨目录始终用同一个池：显式 `--credentials-file <仓根>/.data/bili_cookies.json`，别指望 `.env`。取不到就以未登录状态搜索（结果可能更少、更易被 B 站拦截）。**命令与日志里永远不出现 cookie 明文。**
 
 ## 怎么调
-
-在仓库根目录执行：
 
 ```bash
 python -m bili_tools.search "职场干货" --max-results 20 --auto -o out/search.json
@@ -40,7 +38,7 @@ python -m bili_tools.search "职场干货" --max-results 20 --auto -o out/search
 | `--stale-min-views N` | 陈旧视频最低播放量阈值，默认 100（发布超过 stale-days 天且播放低于此值的视频被过滤） |
 | `--no-enrich-fans` | 关闭 UP 主粉丝数补齐（默认开启，走 B 站公开接口，免费） |
 | `-o/--output PATH` | 产物 JSON 路径（不指定则打印到终端） |
-| `--credentials-file PATH` | 本地凭证池文件路径（默认在当前目录 `.data/` 下探测；也可用 `.env` 的 `BILI_CREDENTIALS_FILE` 指定位置） |
+| `--credentials-file PATH` | 本地凭证池文件路径。不指定该参数时按 进程环境变量 `BILI_CREDENTIALS_FILE` > 运行目录 `.data/bili_cookies.json`（存在即用）> 仓根 `.data/bili_cookies.json` 依次取池；`BILI_CREDENTIALS_FILE` **只认终端导出的进程值，写 `.env` 无效** |
 | `--sample-size N` | 喂给大模型看样的样本条数，默认 20 |
 | `--max-candidates N` | 最多采纳的候选改写词数，默认 5 |
 | `--no-cookie` | 不使用任何凭证（公开接口匿名搜索，结果可能更少） |
@@ -65,6 +63,6 @@ JSON 结构为 `{"stats": {...}, "videos": [...]}`。每条视频含 `video_id`�
 
 - **结果比 `--max-results` 少是正常现象**：短视频和陈旧低播放视频会被过滤，按实际条数如实汇报，别当成搜索失败。
 - **`--auto` 不改变「搜不搜」**：不加 `--auto` 也会用原关键词照常完成搜索并出产物，不存在「停在候选词等人选」；想参考换词建议时看产物 `stats.candidates`（仅模型选词启用且产出候选时有），觉得合适可加 `--auto` 重跑或换词再搜。
-- **看到「降级必报」就要转述**：stderr 出现「智能选词这一步没有大模型参与」类提示时，交付时必须向用户说明。
+- **看到「[降级必报]」就要转述，但转述不是复读**：stderr 出现「智能选词这一步没有大模型参与，用的是你的原词」类提示时，交付时用一句人话告诉用户（如「这次没做智能换词，按你原话搜的」），命令输出原文是给你的原料，别整段贴给用户。
 - **关键词含拉黑词**：预检会直接拦截并说明原因，这是保护机制，不要改字绕过。
 - **验证链路请用小量**：测试用 `--max-results 3` 这档即可，不要随手大池子反复打接口。
