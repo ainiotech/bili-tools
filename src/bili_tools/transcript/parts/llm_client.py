@@ -326,6 +326,9 @@ class LLMClient:
         }
         url = f"{self._base_url}/chat/completions"
         actual_model = payload.get("model", self._model)
+        # 报错定位后缀：实际请求地址与模型名（不含 key），用户据此判断是不是
+        # NEWAPI_BASE / LLM_MODEL 配错。
+        where = f"（地址 {url}，模型 {actual_model}）"
 
         normal_attempts = 0
         empty_retries_used = 0
@@ -384,13 +387,13 @@ class LLMClient:
                     # 延迟分流模式：超时是模型属性，重试同一模型无价值，
                     # 第一次超时即抛出，由调用方切换到链中下一个模型
                     raise LLMError(
-                        f"LLM 请求超时（延迟分流模式，不重试直接切换）: {exc}",
+                        f"LLM 请求超时（延迟分流模式，不重试直接切换）: {exc}{where}",
                         kind=KIND_TIMEOUT,
                     ) from exc
                 # 防线⑤：超时重试
                 if normal_attempts >= self._max_retries:
                     raise LLMError(
-                        f"LLM 请求超时（已重试 {normal_attempts} 次）: {exc}",
+                        f"LLM 请求超时（已重试 {normal_attempts} 次）: {exc}{where}",
                         kind=KIND_TIMEOUT,
                     ) from exc
                 normal_attempts += 1
@@ -404,7 +407,7 @@ class LLMClient:
                     # 防线⑤：可重试的 HTTP 错误
                     if normal_attempts >= self._max_retries:
                         raise LLMError(
-                            f"HTTP {status}（已重试 {normal_attempts} 次）",
+                            f"HTTP {status}（已重试 {normal_attempts} 次）{where}",
                             kind=KIND_HTTP,
                             status_code=status,
                         ) from exc
@@ -418,7 +421,7 @@ class LLMClient:
                 else:
                     # 不可重试的 4xx
                     raise LLMError(
-                        f"HTTP {status}: {exc.response.text}",
+                        f"HTTP {status}: {exc.response.text}{where}",
                         kind=KIND_HTTP,
                         status_code=status,
                     ) from exc
@@ -426,7 +429,7 @@ class LLMClient:
                 # 连接错误等请求异常
                 if normal_attempts >= self._max_retries:
                     raise LLMError(
-                        f"请求异常（已重试 {normal_attempts} 次）: {exc}",
+                        f"请求异常（已重试 {normal_attempts} 次）: {exc}{where}",
                         kind=KIND_HTTP,
                     ) from exc
                 normal_attempts += 1

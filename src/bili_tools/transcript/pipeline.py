@@ -231,7 +231,7 @@ async def _apply_correction_async(
     correction = await correct(result.raw_text, llm_callable)
     result.corrected_text = correction.corrected_text
     if correction.error:
-        logger.warning("纠错失败 %s: %s", video_id, correction.error)
+        logger.warning("大模型校对失败 %s: %s", video_id, correction.error)
 
 
 def _failed_output(
@@ -465,14 +465,14 @@ async def _transcribe_from_asr_impl(
 
     兜底链：Gemini（付费级，带句级时间轴）→ 硅基 ASR（兜底，无时间轴）。
     """
-    # 检查 ASR 依赖：需要音频下载器 + 至少一个转写出口（Gemini / 硅基）
+    # 检查识别出口：需要音频下载器 + 至少一个转写出口（大模型听音识别 / 硅基流动识别）
     if download_audio_fn is None or (
         asr_client is None and gemini_client is None
     ):
         return _failed_output(
             video_id,
-            "无 CC 字幕且 ASR 未配置（需要音频下载器和至少一个转写出口："
-            "Gemini / 硅基 ASR）",
+            "无 CC 字幕，且识别出口未配置（需要音频下载器和至少一个转写出口："
+            "大模型听音识别 / 硅基流动识别）",
         )
 
     url = f"https://www.bilibili.com/video/{video_id}"
@@ -503,7 +503,7 @@ async def _transcribe_from_asr_impl(
     if gemini_client is not None:
         gem_start = time.monotonic()
         logger.warning(
-            "付费提示 %s：无 CC 字幕，走 Gemini 转写（付费级，约几分钱/条）",
+            "付费提示 %s：无 CC 字幕，走大模型听音识别（付费级，约几分钱/条）",
             video_id,
         )
         try:
@@ -512,16 +512,16 @@ async def _transcribe_from_asr_impl(
                 llm_callable,
             )
         except Exception as exc:
-            # Gemini 失败（含防假成功拦截、超时、重试耗尽）→ 中文日志后
-            # 降级硅基；兜底语义保持不变
+            # 大模型听音识别失败（含防假成功拦截、超时、重试耗尽）→ 中文日志后
+            # 降级硅基流动识别；兜底语义保持不变
             gem_elapsed = time.monotonic() - gem_start
-            gemini_reason = f"Gemini 转写失败: {type(exc).__name__}: {exc}"
+            gemini_reason = f"大模型听音识别失败: {type(exc).__name__}: {exc}"
             logger.warning(
-                "Gemini 转写失败 %s（降级硅基 ASR，耗时 %.1fs）: %s",
+                "大模型听音识别失败 %s（降级硅基流动识别，耗时 %.1fs）: %s",
                 video_id, gem_elapsed, exc,
             )
             logger.info(
-                "转写耗时明细(含降级): bvid=%s, 下载=%.1fs, Gemini识别=%.1fs(失败), "
+                "转写耗时明细(含降级): bvid=%s, 下载=%.1fs, 大模型听音识别=%.1fs(失败), "
                 "音频=%.1fMB",
                 video_id, dl_elapsed, gem_elapsed, audio_mb,
             )
@@ -532,26 +532,26 @@ async def _transcribe_from_asr_impl(
                 gemini_out.gemini_seconds = gem_elapsed
                 gemini_out.audio_size_mb = audio_mb
                 logger.info(
-                    "转写耗时明细: bvid=%s, 下载=%.1fs, Gemini识别=%.1fs, "
+                    "转写耗时明细: bvid=%s, 下载=%.1fs, 大模型听音识别=%.1fs, "
                     "音频=%.1fMB",
                     video_id, dl_elapsed, gem_elapsed, audio_mb,
                 )
                 return gemini_out
     elif gemini_expected:
-        # auto 通道却没有 Gemini 客户端：缺 NEWAPI_KEY 或装配失败。
+        # auto 通道却没有大模型听音识别客户端：缺 NEWAPI_KEY 或装配失败。
         # 这不是静默跳过——记降级原因，随产物与 stdout 汇总一起报出来。
-        gemini_reason = "Gemini 转写未装配（缺 NEWAPI_KEY 或装配失败）"
+        gemini_reason = "大模型听音识别未装配（缺 NEWAPI_KEY 或装配失败）"
         logger.warning(
-            "无 CC 字幕且 Gemini 未装配 %s：%s（降级硅基 ASR，无句级时间轴）",
+            "无 CC 字幕且大模型听音识别未装配 %s：%s（降级硅基流动识别，无句级时间轴）",
             video_id, gemini_reason,
         )
 
-    # --- 硅基 ASR 兜底（无时间轴） ---
+    # --- 硅基流动识别兜底（无时间轴） ---
     if asr_client is None:
         error_msg = (
-            f"硅基 ASR 未配置，且{gemini_reason}"
+            f"硅基流动识别未配置，且{gemini_reason}"
             if gemini_reason
-            else "无 CC 字幕且硅基 ASR 未配置"
+            else "无 CC 字幕，且硅基流动识别未配置"
         )
         return _failed_output(
             video_id,
@@ -565,7 +565,7 @@ async def _transcribe_from_asr_impl(
     except Exception as exc:
         return _failed_output(
             video_id,
-            f"ASR 转写异常: {type(exc).__name__}: {exc}",
+            f"硅基流动识别转写异常: {type(exc).__name__}: {exc}",
             degraded=bool(gemini_reason),
             degraded_reason=gemini_reason,
         )
@@ -573,7 +573,7 @@ async def _transcribe_from_asr_impl(
     if not asr_result.success:
         return _failed_output(
             video_id,
-            f"ASR 转写失败: {asr_result.error}",
+            f"硅基流动识别转写失败: {asr_result.error}",
             degraded=bool(gemini_reason),
             degraded_reason=gemini_reason,
         )
@@ -586,7 +586,7 @@ async def _transcribe_from_asr_impl(
     if not ok:
         return _failed_output(
             video_id,
-            f"ASR 转写产出垃圾稿: {reason}",
+            f"硅基流动识别产出垃圾稿: {reason}",
             degraded=bool(gemini_reason),
             degraded_reason=gemini_reason,
         )
@@ -647,7 +647,7 @@ async def _transcribe_from_gemini(
     )
 
     if getattr(gemini_result, "status", "") == "empty":
-        logger.info("Gemini 转写为空稿 %s（无可辨识语音）", video_id)
+        logger.info("大模型听音识别为空稿 %s（无可辨识语音）", video_id)
         return TranscriptOutput(
             video_id=video_id,
             result=TranscriptResult(
@@ -657,7 +657,7 @@ async def _transcribe_from_gemini(
                 has_timeline=False,
                 timeline_source="none",
                 status="completed",
-                error="Gemini 转写结果为空（无可辨识语音）",
+                error="大模型听音识别结果为空（无可辨识语音）",
             ),
             correction_skipped=True,
             path="gemini_empty",
@@ -694,13 +694,13 @@ async def _transcribe_from_gemini(
 
     if getattr(gemini_result, "partial", False):
         logger.info(
-            "Gemini 转写成功 %s: 句数=%d 时长=%.1fs（部分稿：缺 %d 段）",
+            "大模型听音识别成功 %s: 句数=%d 时长=%.1fs（部分稿：缺 %d 段）",
             video_id, len(segments), duration_seconds or 0.0,
             int(getattr(gemini_result, "failed_chunks", 0) or 0),
         )
     else:
         logger.info(
-            "Gemini 转写成功 %s: 句数=%d 时长=%.1fs",
+            "大模型听音识别成功 %s: 句数=%d 时长=%.1fs",
             video_id, len(segments), duration_seconds or 0.0,
         )
     return TranscriptOutput(

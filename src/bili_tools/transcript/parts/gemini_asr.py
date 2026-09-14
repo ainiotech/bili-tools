@@ -933,8 +933,11 @@ class GeminiASR:
         """带 429/5xx/网络异常 指数退避重试的请求。400 不重试直接抛错。
 
         所有失败都抛 ``GeminiASRRequestError``（请求层错误），与校验层错误
-        区分——请求层失败换参重试无意义。
+        区分——请求层失败换参重试无意义。报错文案一律带实际生效的网关地址
+        与模型名（不含 key），用户据此能定位是 NEWAPI_BASE / GEMINI_ASR_MODEL
+        配错，而不是只看到一句「请求异常」。
         """
+        where = f"；网关 {self._base_url}/chat/completions，模型 {self._model}"
         last_error: str | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -947,7 +950,7 @@ class GeminiASR:
                         self._max_retries, last_error,
                     )
                     raise GeminiASRRequestError(
-                        f"请求异常（已重试 {self._max_retries} 次）: {last_error}"
+                        f"请求异常（已重试 {self._max_retries} 次）: {last_error}{where}"
                     ) from exc
                 delay = _RETRY_DELAYS[attempt]
                 logger.warning(
@@ -961,12 +964,12 @@ class GeminiASR:
                 return resp
             if resp.status_code == 400:
                 content = resp.text[:500] if resp.text else ""
-                raise GeminiASRRequestError(f"HTTP 400（不重试）: {content}")
+                raise GeminiASRRequestError(f"HTTP 400（不重试）: {content}{where}")
             if resp.status_code == 429 or resp.status_code >= 500:
                 if attempt >= self._max_retries:
                     raise GeminiASRRequestError(
                         f"HTTP {resp.status_code}（已重试 {self._max_retries} 次），"
-                        f"响应: {resp.text[:500]}"
+                        f"响应: {resp.text[:500]}{where}"
                     )
                 delay = _RETRY_DELAYS[attempt]
                 logger.warning(
@@ -977,10 +980,10 @@ class GeminiASR:
                 continue
             # 其他 4xx：不重试，带响应摘录抛错
             raise GeminiASRRequestError(
-                f"HTTP {resp.status_code}（不重试），响应: {resp.text[:500]}"
+                f"HTTP {resp.status_code}（不重试），响应: {resp.text[:500]}{where}"
             )
         assert last_error is not None
-        raise GeminiASRRequestError(last_error)
+        raise GeminiASRRequestError(f"{last_error}{where}")
 
     # ------------------------------------------------------------------
     # 响应处理

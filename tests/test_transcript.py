@@ -443,7 +443,9 @@ def test_auto_channel_gemini_failure_degrades_to_siliconflow() -> None:
     assert asr.calls == 1
     assert out.path == "siliconflow_degraded"
     assert out.degraded is True
-    assert "Gemini 转写失败" in out.degraded_reason
+    assert "大模型听音识别失败" in out.degraded_reason
+    # 降级原因是要给用户看的：不出现内部通道名
+    assert "Gemini" not in out.degraded_reason
     assert out.result.has_timeline is False
     assert out.result.raw_text == FAKE_ASR_TEXT
     assert out.result.corrected_text == out.result.raw_text
@@ -465,6 +467,8 @@ def test_auto_channel_without_gemini_client_marks_degraded() -> None:
     assert out.path == "siliconflow_degraded"
     assert out.degraded is True
     assert "NEWAPI_KEY" in out.degraded_reason
+    assert "大模型听音识别未装配" in out.degraded_reason
+    assert "Gemini" not in out.degraded_reason
 
 
 def test_explicit_siliconflow_channel_is_not_degradation() -> None:
@@ -498,7 +502,10 @@ def test_asr_unconfigured_fails_with_clear_error() -> None:
     )
 
     assert out.path == "failed"
-    assert "ASR 未配置" in (out.result.error or "")
+    assert "识别出口未配置" in (out.result.error or "")
+    # 报错文案说人话：不出现内部通道名 / 内部缩写
+    for internal in ("ASR", "Gemini"):
+        assert internal not in (out.result.error or "")
 
 
 def test_download_failure_is_reported() -> None:
@@ -617,6 +624,98 @@ def test_gemini_timeline_validation_repairs_or_rejects() -> None:
     # 解析不到任何句：硬失败
     with pytest.raises(gemini_asr.GeminiASRError):
         gemini_asr.validate_segments([])
+
+
+def test_gemini_request_error_carries_gateway_and_model() -> None:
+    """请求层报错要带实际网关地址与模型名，用户才知道是不是 NEWAPI_BASE 配错。"""
+    import httpx
+
+    class _BoomClient:
+        async def post(self, url: str, **_: Any) -> Any:
+            raise httpx.ConnectError("假装连不上")
+
+    client = gemini_asr.GeminiASR(
+        api_key="fake-key",
+        base_url="https://gw.example.com/v1/",
+        model="test-model",
+        max_retries=0,
+        client=_BoomClient(),
+    )
+    with pytest.raises(gemini_asr.GeminiASRRequestError) as excinfo:
+        asyncio.run(client._request_with_retry({"model": "test-model"}))  # noqa: SLF001
+    message = str(excinfo.value)
+    assert "请求异常" in message
+    assert "https://gw.example.com/v1/chat/completions" in message
+    assert "test-model" in message
+
+    class _Bad400Client:
+        async def post(self, url: str, **_: Any) -> Any:
+            return httpx.Response(
+                400, text="bad request", request=httpx.Request("POST", url)
+            )
+
+    client = gemini_asr.GeminiASR(
+        api_key="fake-key",
+        base_url="https://gw.example.com/v1",
+        model="test-model",
+        max_retries=0,
+        client=_Bad400Client(),
+    )
+    with pytest.raises(gemini_asr.GeminiASRRequestError) as excinfo:
+        asyncio.run(client._request_with_retry({"model": "test-model"}))  # noqa: SLF001
+    message = str(excinfo.value)
+    assert "HTTP 400" in message
+    assert "https://gw.example.com/v1/chat/completions" in message
+    assert "test-model" in message
+
+
+def test_llm_request_error_carries_gateway_and_model() -> None:
+    """LLM 请求层报错同样带请求地址与模型名，能定位 NEWAPI_BASE / LLM_MODEL 配错。"""
+    import httpx
+
+    from bili_tools.transcript.parts import llm_client
+
+    class _BoomClient:
+        async def post(self, url: str, **_: Any) -> Any:
+            raise httpx.ConnectError("假装连不上")
+
+    client = llm_client.LLMClient(
+        api_key="fake-key",
+        base_url="https://gw.example.com/v1/",
+        model="test-model",
+        max_retries=0,
+        retry_base_delay=0.0,
+        client=_BoomClient(),
+    )
+    with pytest.raises(llm_client.LLMError) as excinfo:
+        asyncio.run(client.chat_completion_with_meta("system", "user"))
+    message = str(excinfo.value)
+    assert "请求异常" in message
+    assert "https://gw.example.com/v1/chat/completions" in message
+    assert "test-model" in message
+
+    class _UnauthorizedClient:
+        async def post(self, url: str, **_: Any) -> Any:
+            return httpx.Response(
+                401,
+                text="unauthorized",
+                request=httpx.Request("POST", url),
+            )
+
+    client = llm_client.LLMClient(
+        api_key="fake-key",
+        base_url="https://gw.example.com/v1",
+        model="test-model",
+        max_retries=0,
+        retry_base_delay=0.0,
+        client=_UnauthorizedClient(),
+    )
+    with pytest.raises(llm_client.LLMError) as excinfo:
+        asyncio.run(client.chat_completion_with_meta("system", "user"))
+    message = str(excinfo.value)
+    assert "HTTP 401" in message
+    assert "https://gw.example.com/v1/chat/completions" in message
+    assert "test-model" in message
 
 
 # ---------------------------------------------------------------------------
@@ -835,6 +934,51 @@ def test_check_levels_reports_missing_keys() -> None:
     assert levels["siliconflow"]["available"] is False
     assert levels["llm_correction"]["available"] is False
     assert "autodl" not in levels
+    # 上屏的是人话名：内部通道名（gemini/siliconflow/llm_correction）不露出来
+    assert [level["label"] for level in levels.values()] == [
+        "CC 字幕",
+        "大模型听音识别",
+        "硅基流动识别",
+        "大模型校对",
+    ]
+
+
+def test_cost_notice_only_when_paid_level_assembled(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """成本提示按装配级：没装配的付费级不许打「会花钱」的误导提示。"""
+    # 一个 key 都没配：如实说会失败，不出现「会走…（付费）」
+    cli._print_cost_notice("auto", gemini_ready=False, siliconflow_ready=False)
+    out = capsys.readouterr().out
+    assert "不会产生费用" in out
+    assert "约几分钱" not in out
+
+    # 只装配硅基流动：说清改走硅基（走额度），不提听音识别的费用
+    cli._print_cost_notice("auto", gemini_ready=False, siliconflow_ready=True)
+    out = capsys.readouterr().out
+    assert "硅基流动识别" in out and "约几分钱" not in out
+
+    # 装配了大模型听音识别：付费提示照旧（花钱之前先说清）
+    cli._print_cost_notice("auto", gemini_ready=True, siliconflow_ready=False)
+    out = capsys.readouterr().out
+    assert "成本提示" in out and "约几分钱" in out
+
+    # 显式 --channel cc 且配了 NEWAPI_KEY：CC 获取免费≠整条链免费，
+    # 校对已装配仍会付费——提示必须如实，不许打「不会产生费用」的空头承诺
+    cli._print_cost_notice("cc", gemini_ready=True, siliconflow_ready=True)
+    out = capsys.readouterr().out
+    assert "大模型校对" in out and "付费" in out and "--free-only" in out
+    assert "不会产生费用" not in out
+
+    # --channel cc 且一个 key 都没配：如实零费用，不打付费提示
+    cli._print_cost_notice("cc", gemini_ready=False, siliconflow_ready=False)
+    out = capsys.readouterr().out
+    assert "不会产生费用" in out and "成本提示" not in out
+
+    # --channel siliconflow 但没配 key：如实说会失败，不假装能走
+    cli._print_cost_notice("siliconflow", gemini_ready=False, siliconflow_ready=False)
+    out = capsys.readouterr().out
+    assert "会如实失败" in out and "成本提示" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -878,15 +1022,26 @@ def test_write_artifacts_falls_back_to_raw_when_corrected_missing(tmp_path: Path
 
 def test_paid_flag_and_marks() -> None:
     assert cli._paid_flag({"path": "cc"}) == "否"
-    # _paid_flag 返回标记本体；「是（…）」外壳由汇总行加
-    assert cli._paid_flag({"path": "gemini"}) == "转写通道=gemini"
-    assert cli._paid_flag({"path": "gemini_empty"}) == "转写通道=gemini_empty"
-    assert cli._paid_flag({"path": "siliconflow_degraded"}) == "转写通道=siliconflow_degraded"
-    # 走了 LLM 纠错也算付费
+    # 上屏用的人话标记（「是（…）」外壳由汇总行加）
+    assert cli._paid_flag({"path": "gemini"}) == "大模型听音识别"
+    assert cli._paid_flag({"path": "gemini_empty"}) == "大模型听音识别"
+    assert cli._paid_flag({"path": "siliconflow_degraded"}) == "硅基流动识别"
+    # 走了大模型校对也算付费
     assert cli._paid_flag(
         {"path": "cc", "corrected_text": "x", "correction_skipped": False}
-    ) == "LLM纠错"
+    ) == "大模型校对"
     assert cli._paid_marks({"path": "cc", "corrected_text": "x", "correction_skipped": True}) == []
+    # 边界：产物 JSON 的 paid 字段仍写内部口径（文档按字段值写），只有上屏换人话
+    assert cli._paid_marks(
+        {"path": "siliconflow_degraded", "corrected_text": "x", "correction_skipped": False}
+    ) == ["转写通道=siliconflow_degraded", "LLM纠错"]
+    assert cli._display_mark("转写通道=gemini") == "大模型听音识别"
+    assert cli._display_mark("LLM纠错") == "大模型校对"
+    # 汇总行与 --check 共用同一套人话标签
+    assert cli._channel_label({"path": "siliconflow_asr"}) == "硅基流动识别"
+    assert cli._channel_label({"source": "cc_subtitle"}) == "CC 字幕"
+    assert cli._channel_label({"path": "failed"}) == "失败"
+    assert cli._channel_label({"path": "没有映射的路径"}) == "未知"
 
 
 def test_degradation_notes_report_skipped_correction() -> None:
@@ -896,15 +1051,15 @@ def test_degradation_notes_report_skipped_correction() -> None:
         "raw_text": "原稿",
         "correction_skipped": True,
         "degraded": True,
-        "degraded_reason": "Gemini 转写未装配（缺 NEWAPI_KEY 或装配失败）",
+        "degraded_reason": "大模型听音识别未装配（缺 NEWAPI_KEY 或装配失败）",
     }
     notes = cli._degradation_notes(result, free_only=False)
     assert len(notes) == 2
     assert any("NEWAPI_KEY" in note for note in notes)
-    assert any("LLM 纠错未跑" in note for note in notes)
-    # 免费档：纠错跳过属预期，只保留其它降级说明
+    assert any("大模型校对未跑" in note for note in notes)
+    # 免费档：校对跳过属预期，只保留其它降级说明
     assert cli._degradation_notes(result, free_only=True) == [notes[0]]
-    # 失败条目不再重复报纠错跳过
+    # 失败条目不再重复报校对跳过
     failed = dict(result, status="failed", degraded=False, degraded_reason="")
     assert cli._degradation_notes(failed, free_only=False) == []
 
@@ -924,7 +1079,7 @@ def test_print_summary_returns_nonzero_when_any_failed(
             "video_id": BV2,
             "status": "failed",
             "path": "failed",
-            "error": "无 CC 字幕且 ASR 未配置",
+            "error": "无 CC 字幕，且识别出口未配置",
             "correction_skipped": True,
         },
     ]
@@ -932,10 +1087,76 @@ def test_print_summary_returns_nonzero_when_any_failed(
     out = capsys.readouterr().out
     assert code == 1
     assert "=== 完成：1/2 成功 ===" in out
-    assert f"[1/2] {BV}｜状态=completed｜通道=cc｜付费=否" in out
-    assert "错误：无 CC 字幕且 ASR 未配置" in out
-    assert "LLM 纠错未跑" in out
+    assert f"[1/2] {BV}｜状态=completed｜通道=CC 字幕｜付费=否" in out
+    assert f"[2/2] {BV2}｜状态=failed｜通道=失败" in out
+    assert "错误：无 CC 字幕，且识别出口未配置" in out
+    assert "大模型校对未跑" in out
     assert "产物：a.txt" in out
+
+
+def test_print_summary_uses_human_channel_labels(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """汇总行说人话：内部通道名不出现在 stdout（产物 JSON 里的字段值照旧）。"""
+    bv_sf = "BV1zz411c7mF"
+    bv_fail = "BV1ww411c7mG"
+    results = [
+        {"video_id": BV, "status": "completed", "path": "cc", "raw_text": "稿"},
+        {"video_id": BV2, "status": "completed", "path": "gemini", "raw_text": "稿"},
+        {
+            "video_id": bv_sf,
+            "status": "completed",
+            "path": "siliconflow_degraded",
+            "raw_text": "稿",
+            "corrected_text": "稿",
+            "correction_skipped": False,
+        },
+        {
+            "video_id": bv_fail,
+            "status": "failed",
+            "path": "failed",
+            "error": "无 CC 字幕，且识别出口未配置",
+        },
+    ]
+    cli._print_summary(results, {}, free_only=False)
+    out = capsys.readouterr().out
+
+    assert f"{BV}｜状态=completed｜通道=CC 字幕" in out
+    assert f"{BV2}｜状态=completed｜通道=大模型听音识别" in out
+    assert f"{bv_sf}｜状态=completed｜通道=硅基流动识别" in out
+    assert f"{bv_fail}｜状态=failed｜通道=失败" in out
+    # 付费标记同样说人话（产物 JSON 的 paid 字段才是内部口径）
+    assert "付费=是（大模型听音识别）" in out
+    assert "付费=是（硅基流动识别、大模型校对）" in out
+    for internal in ("gemini", "siliconflow", "llm_correction", "LLM纠错"):
+        assert internal not in out
+
+
+def test_print_summary_hides_empty_artifact_paths(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """失败条目不再列空产物路径行；成功条目照常给路径。"""
+    results = [
+        {"video_id": BV, "status": "completed", "path": "cc", "raw_text": "原稿"},
+        {
+            "video_id": BV2,
+            "status": "failed",
+            "path": "failed",
+            "error": "无 CC 字幕，且识别出口未配置",
+        },
+    ]
+    written = {
+        BV: [Path(f"{BV}_raw.txt")],
+        # 失败条目的空文件仍然落盘（segments.json 留失败记录），但不该当产物报出来
+        BV2: [Path(f"{BV2}_raw.txt"), Path(f"{BV2}_corrected.txt")],
+    }
+    cli._print_summary(results, written, free_only=False)
+    out = capsys.readouterr().out
+
+    assert f"产物：{BV}_raw.txt" in out
+    assert f"{BV2}_raw.txt" not in out
+    assert f"{BV2}_corrected.txt" not in out
+    assert "产物：无（本条没产出稿件" in out
 
 
 # ---------------------------------------------------------------------------
@@ -960,7 +1181,7 @@ def test_main_single_video_free_only_end_to_end(
     out = capsys.readouterr().out
 
     assert code == 0
-    assert f"[1/1] {BV}｜状态=completed｜通道=cc｜付费=否" in out
+    assert f"[1/1] {BV}｜状态=completed｜通道=CC 字幕｜付费=否" in out
     assert "--free-only 只走 CC 字幕" in out
     # 免费档不该出现成本提示
     assert "成本提示" not in out
@@ -975,19 +1196,158 @@ def test_main_auto_channel_without_keys_fails_honestly(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """无 CC、无 key：如实失败 + 成本提示在花钱之前出现，不假装成功。"""
+    """无 CC、无 key：如实失败，不打「会走大模型听音识别（付费）」的误导提示。"""
     _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: None)
 
     code = cli.main([BV, "--out", str(tmp_path)])
     out = capsys.readouterr().out
 
     assert code == 1
-    assert "成本提示" in out
-    assert out.index("成本提示") < out.index("=== 完成")
+    # 一个付费级都没装配：不许打「会花钱」的成本提示，改成如实降级说明
+    assert "成本提示" not in out
+    assert "约几分钱" not in out
+    assert "不会产生费用" in out
     assert f"｜付费=否" in out
-    assert "错误：无 CC 字幕且 ASR 未配置" in out
+    assert "错误：无 CC 字幕，且识别出口未配置" in out
+    assert "产物：无（本条没产出稿件" in out
+    # 汇总里不出现内部通道名 / 内部缩写（产物 JSON 的字段值另说）
+    for internal in ("gemini", "siliconflow", "ASR"):
+        assert internal not in out
     doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
     assert doc["status"] == "failed"
+
+
+def test_main_auto_channel_with_key_prints_cost_notice(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """装配了付费级（NEWAPI_KEY）才在花钱之前打成本提示。"""
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: None)
+
+    code = cli.main([BV, "--out", str(tmp_path)])
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "成本提示" in out and "约几分钱" in out
+    assert out.index("成本提示") < out.index("=== 完成")
+
+
+def _install_llm_client_spy(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """把 ``cli.LLMClient`` 换成假客户端（真 `_build_llm_callable` 照跑）。
+
+    返回记录列表：每个元素是一次被构造出的 client 的 user_prompt 记录，
+    全程零网络（chat_completion 本地返回固定校对稿）。
+    """
+    clients: list[list[str]] = []
+
+    class _SpyLLMClient:
+        def __init__(
+            self,
+            *,
+            api_key: str = "",
+            base_url: str = "",
+            model: str = "",
+            **_: Any,
+        ) -> None:
+            assert api_key  # 装配前置仍由真实 _build_llm_callable 把守
+            self.prompts: list[str] = []
+            clients.append(self.prompts)
+
+        async def chat_completion(
+            self, system_prompt: str, user_prompt: str, **_: Any
+        ) -> str:
+            self.prompts.append(user_prompt)
+            return f"校对后：{user_prompt}"
+
+    monkeypatch.setattr(cli, "LLMClient", _SpyLLMClient)
+    return clients
+
+
+def test_main_channel_cc_with_key_runs_and_discloses_correction_cost(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """P1 回归：--channel cc + NEWAPI_KEY——校对契约保留，但成本提示必须如实。
+
+    走真实装配/编排路径（只换 LLMClient 类与适配器替身）：
+    - 开跑前说清「CC 获取免费、大模型校对是付费调用」，不再空头承诺零费用；
+    - mock LLM 真的被调用了一次（校对照跑，不是为规避问题而禁用）；
+    - 汇总明标「付费=是（大模型校对）」，产物 JSON 的 paid 内部值不变。
+    """
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    prompts = _install_llm_client_spy(monkeypatch)
+    subtitle = [
+        FakeSubtitleSegment(0.0, 2.0, "一句话"),
+        FakeSubtitleSegment(2.0, 4.0, "两句话"),
+    ]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    code = cli.main(
+        [BV, "--channel", "cc", "--out", str(tmp_path), "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert sum(len(p) for p in prompts) == 1  # 校对真的跑了
+    assert "成本提示" in out and "大模型校对" in out and "付费" in out
+    assert "不会产生费用" not in out  # 不许再打假的免费承诺
+    assert "--free-only" in out  # 指明唯一能保证零费用的路
+    assert "付费=是（大模型校对）" in out
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["paid"] == ["LLM纠错"]  # JSON 内部口径零改动
+    assert doc["correction_skipped"] is False
+    corrected = (tmp_path / f"{BV}_corrected.txt").read_text(encoding="utf-8")
+    assert corrected == "校对后：一句话\n两句话"
+
+
+def test_main_channel_cc_free_only_never_touches_llm(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """对照：同样参数加 --free-only——校对不装配，LLM 零调用，零费用承诺成立。"""
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    prompts = _install_llm_client_spy(monkeypatch)
+    subtitle = [FakeSubtitleSegment(0.0, 2.0, "一句话")]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    code = cli.main(
+        [BV, "--channel", "cc", "--free-only", "--out", str(tmp_path),
+         "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert prompts == []  # LLMClient 一次都没构造（真·零费用档）
+    assert "成本提示" not in out
+    assert "--free-only 只走 CC 字幕" in out
+    doc = json.loads((tmp_path / f"{BV}.segments.json").read_text(encoding="utf-8"))
+    assert doc["paid"] == []
+    assert doc["correction_skipped"] is True
+
+
+def test_main_channel_cc_without_key_stays_free(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--channel cc 且未配 NEWAPI_KEY：校对没装配，如实报零费用（不报付费）。"""
+    prompts = _install_llm_client_spy(monkeypatch)
+    subtitle = [FakeSubtitleSegment(0.0, 2.0, "一句话")]
+    _patch_cli_deps(monkeypatch, subtitle_for=lambda vid: subtitle)
+
+    code = cli.main(
+        [BV, "--channel", "cc", "--out", str(tmp_path), "--concurrency", "1"]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert prompts == []
+    assert "不会产生费用" in out and "成本提示" not in out
+    assert "付费=否" in out
 
 
 def test_main_batch_file_and_bad_lines(
@@ -1078,6 +1438,43 @@ def test_main_returns_3_when_dependency_missing(
     assert "pip install -e ." in captured.err
 
 
+def test_main_returns_3_when_runtime_parts_unimportable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """顶层运行期零件缺依赖（如 httpx 没装）：开跑即 exit 3，不裸 traceback。"""
+    monkeypatch.setattr(
+        cli, "_PART_IMPORT_ERROR", ImportError("No module named 'httpx'")
+    )
+
+    code = cli.main([BV, "--out", "out"])
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "环境缺依赖" in captured.err
+    assert "httpx" in captured.err
+    assert "pip install -e ." in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_cli_import_survives_missing_httpx() -> None:
+    """httpx 缺失时 cli 模块照样能导入，并给出 exit 3 人话提示（不裸 traceback）。"""
+    import importlib
+
+    saved = dict(sys.modules)
+    try:
+        for name in list(sys.modules):
+            if name == "httpx" or name.startswith("bili_tools.transcript"):
+                del sys.modules[name]
+        sys.modules["httpx"] = None  # 让 import httpx 抛 ImportError
+        reloaded = importlib.import_module("bili_tools.transcript.cli")
+        assert reloaded._PART_IMPORT_ERROR is not None
+        assert "httpx" in str(reloaded._PART_IMPORT_ERROR)
+        assert reloaded.main([BV, "--out", "out"]) == 3
+    finally:
+        for name in [n for n in sys.modules if n not in saved]:
+            del sys.modules[name]
+        sys.modules.update(saved)
+
+
 # ---------------------------------------------------------------------------
 # CLI：--check（只读免费接口）
 # ---------------------------------------------------------------------------
@@ -1114,16 +1511,81 @@ class _FakeFarm:
         return self.credentials.get(credential_id)
 
 
-def test_check_reports_levels_without_paid_calls(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+class _FakeProbeResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+class _FakeProbeClient:
+    """假 httpx 客户端：记录 (url, Authorization)，返回固定状态码或抛固定异常。"""
+
+    def __init__(
+        self, *, status_code: int | None = None, error: Exception | None = None
+    ) -> None:
+        self._status_code = status_code or 200
+        self._error = error
+        self.requests: list[tuple[str, str]] = []
+
+    async def __aenter__(self) -> "_FakeProbeClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def get(self, url: str, headers: dict[str, str]) -> _FakeProbeResponse:
+        self.requests.append((url, headers.get("Authorization", "")))
+        if self._error is not None:
+            raise self._error
+        return _FakeProbeResponse(self._status_code)
+
+
+def _patch_check_deps(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cookie_probe: dict[str, Any] | None = None,
 ) -> None:
+    """--check 的替身：凭证池 + cookie 在线校验（零网络）。"""
     monkeypatch.setattr(cli, "load_credential_farm", lambda: _FakeFarm)
 
     async def _probe(cookie: str, *, timeout: float = 10.0) -> dict[str, Any]:
         assert cookie == "SESSDATA=fake-cookie-value"   # 只在校验里用，不打印
-        return {"ok": True, "uname": "测试账号"}
+        return cookie_probe or {"ok": True, "uname": "测试账号"}
 
     monkeypatch.setattr(cli, "_probe_cookie", _probe)
+
+
+def _patch_gateway_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reachable: bool,
+    reason: str = "",
+    calls: list[tuple[str, str]] | None = None,
+) -> None:
+    """网关探测替身：记录探测地址，绝不真打网络。"""
+
+    async def _probe(
+        base_url: str, api_key: str, *, timeout: float = 5.0
+    ) -> dict[str, Any]:
+        if calls is not None:
+            calls.append((base_url, api_key))
+        return {
+            "reachable": reachable,
+            "status": 200 if reachable else None,
+            "reason": reason
+            or ("HTTP 200" if reachable else "连接失败（ConnectError: 假网络错）"),
+        }
+
+    monkeypatch.setattr(cli, "_probe_gateway", _probe)
+
+
+def test_check_reports_levels_without_paid_calls(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_check_deps(monkeypatch)
+    gateway_calls: list[tuple[str, str]] = []
+    _patch_gateway_probe(
+        monkeypatch, reachable=True, reason="HTTP 200", calls=gateway_calls
+    )
 
     args = _args(check=True, cookie_file=None)
     code = asyncio.run(cli.check_credentials(args))
@@ -1134,11 +1596,179 @@ def test_check_reports_levels_without_paid_calls(
     assert "凭证池号数：1（可用 1）" in out
     assert "在线校验=通过" in out
     assert "转写级可用性：" in out
-    assert "- gemini（付费）：不可用" in out
-    assert "- cc（免费）" in out
+    # 没配 NEWAPI_KEY：一次探测都不发（零网络），只如实说明跳过
+    assert gateway_calls == []
+    # 人话名上屏，内部通道名一个都不许露
+    assert "- 大模型听音识别（付费）：不可用" in out
+    assert "- 大模型校对（付费）：不可用" in out
+    assert "- 硅基流动识别（付费）：不可用" in out
+    assert "- CC 字幕（免费）" in out
+    for internal in ("gemini", "siliconflow", "llm_correction"):
+        assert internal not in out
     assert "GPU 烧钱档" in out
+    # 没配 NEWAPI_KEY：不真去打网关，只如实说明跳过
+    assert "大模型网关连通性：未探测（缺 NEWAPI_KEY" in out
     # 安全红线：cookie 明文绝不进 stdout
     assert "fake-cookie-value" not in out
+
+
+def test_check_gateway_unreachable_is_red_light(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """NEWAPI_BASE 没配：探默认本机网关；不可达 → 红灯 + 打出实际地址 + 配置引导。"""
+    _patch_check_deps(monkeypatch)
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    calls: list[tuple[str, str]] = []
+    _patch_gateway_probe(
+        monkeypatch,
+        reachable=False,
+        reason="连接失败（ConnectError: 打不通）",
+        calls=calls,
+    )
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert calls == [(cli.ASR_DEFAULT_BASE_URL, FAKE_NEWAPI_KEY)]
+    # 必说的一句：当前用默认本机网关 + 公网用户该怎么配
+    assert "当前用默认本机网关 http://127.0.0.1:3000/v1" in out
+    assert "公网用户请在 .env 配 NEWAPI_BASE" in out
+    assert "探测结果：不可达" in out
+    assert "- 大模型听音识别（付费）：不可用" in out
+    assert "网关不可达：当前使用的地址是 http://127.0.0.1:3000/v1" in out
+    # 校对级：NEWAPI_BASE 没配时请求会打到 api.openai.com，同样如实红灯
+    assert "- 大模型校对（付费）：不可用" in out
+    assert "api.openai.com" in out
+    # key 明文不上屏
+    assert FAKE_NEWAPI_KEY not in out
+
+
+def test_check_gateway_reachable_with_configured_base(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """NEWAPI_BASE 配了且可达：两个网关级都亮绿灯，不再提默认本机网关。"""
+    _patch_check_deps(monkeypatch)
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    monkeypatch.setenv("NEWAPI_BASE", "https://gw.example.com/v1")
+    calls: list[tuple[str, str]] = []
+    _patch_gateway_probe(monkeypatch, reachable=True, reason="HTTP 200", calls=calls)
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert calls == [("https://gw.example.com/v1", FAKE_NEWAPI_KEY)]
+    assert "大模型网关连通性" in out
+    assert "探测结果：可达（HTTP 200）" in out
+    assert "- 大模型听音识别（付费）：可用" in out
+    assert "- 大模型校对（付费）：可用" in out
+    assert "默认本机网关" not in out
+
+
+def test_probe_gateway_status_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """探测只发一个免费 GET（<base>/models），状态码分类成人话结论。"""
+    import httpx
+
+    def _install(
+        *, status_code: int | None = None, error: Exception | None = None
+    ) -> _FakeProbeClient:
+        fake = _FakeProbeClient(status_code=status_code, error=error)
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: fake)
+        return fake
+
+    ok = _install(status_code=200)
+    result = asyncio.run(cli._probe_gateway("https://gw.example.com/v1/", "fake-key"))
+    assert result["reachable"] is True and result["status"] == 200
+    assert ok.requests == [("https://gw.example.com/v1/models", "Bearer fake-key")]
+
+    _install(status_code=401)
+    result = asyncio.run(cli._probe_gateway("https://gw.example.com/v1", "fake-key"))
+    assert result["reachable"] is True and "key 被拒绝" in result["reason"]
+
+    _install(status_code=503)
+    result = asyncio.run(cli._probe_gateway("https://gw.example.com/v1", "fake-key"))
+    assert result["reachable"] is True and "服务异常" in result["reason"]
+
+    _install(error=httpx.ReadTimeout("探测超时"))
+    result = asyncio.run(cli._probe_gateway("https://gw.example.com/v1", "fake-key"))
+    assert result["reachable"] is False and result["status"] is None
+    assert "ReadTimeout" in result["reason"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 503])
+def test_check_gateway_reachable_but_not_success_is_red_light(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+) -> None:
+    """P1 回归：网关可达但应答非 2xx（key 被拒/服务异常）——该级必须红灯。
+
+    走真实 `_probe_gateway`（假 httpx.AsyncClient），钉的是 --check 最终输出：
+    光「可达」不给绿灯，必须带实际地址与被拒/异常原因。
+    """
+    import httpx
+
+    _patch_check_deps(monkeypatch)
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    monkeypatch.setenv("NEWAPI_BASE", "https://gw.example.com/v1")
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: _FakeProbeClient(status_code=status)
+    )
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    # 两个网关级都不许亮绿灯
+    assert "- 大模型听音识别（付费）：不可用" in out
+    assert "- 大模型校对（付费）：不可用" in out
+    assert "（付费）：可用" not in out
+    # 红灯必须带实际地址与原因
+    assert "当前使用的地址是 https://gw.example.com/v1" in out
+    assert f"HTTP {status}" in out
+    if status in (401, 403):
+        assert "key 被拒绝" in out
+    else:
+        assert "服务异常" in out
+    assert "可达但应答异常" in out
+    # key 明文不上屏
+    assert FAKE_NEWAPI_KEY not in out
+
+
+def test_gateway_level_state_judges_by_success_status() -> None:
+    """单元口径：只有 2xx 是绿灯；401/403/5xx/状态缺失一律红灯带地址。"""
+    base = {
+        "configured": True,
+        "base_configured": True,
+        "base": "https://gw.example.com/v1",
+    }
+
+    def _gw(**kw: Any) -> dict[str, Any]:
+        return {**base, "reachable": True, **kw}
+
+    ok = cli._gateway_level_state("gemini", _gw(status=200, reason="HTTP 200"))
+    assert ok[0] == "可用" and "https://gw.example.com/v1" in ok[1]
+
+    for status, reason in (
+        (401, "HTTP 401（网关可达，但 key 被拒绝，请核对 NEWAPI_KEY）"),
+        (403, "HTTP 403（网关可达，但 key 被拒绝，请核对 NEWAPI_KEY）"),
+        (503, "HTTP 503（网关可达但服务异常）"),
+        (404, "HTTP 404（网关可达，但探测未返回成功，请核对 NEWAPI_BASE 路径）"),
+    ):
+        for level in ("gemini", "llm_correction", "siliconflow"):
+            state, detail = cli._gateway_level_state(level, _gw(status=status, reason=reason))
+            assert state == "不可用", (level, status)
+            assert "当前使用的地址是 https://gw.example.com/v1" in detail
+            assert reason in detail
+
+    # 可达但没有成功状态码（异常应答）也不许绿灯
+    state, _ = cli._gateway_level_state("gemini", _gw(status=None, reason="?"))
+    assert state == "不可用"
+    # 2xx 边缘（204）也算成功
+    assert cli._gateway_level_state("gemini", _gw(status=204, reason="HTTP 204"))[0] == "可用"
 
 
 def test_check_offline_when_probe_fails(
