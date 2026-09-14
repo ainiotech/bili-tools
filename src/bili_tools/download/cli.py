@@ -24,6 +24,10 @@ from .downloader import AudioDownloadResult, VideoDownloadResult
 
 logger = logging.getLogger(__name__)
 
+# 用户可见日志统一格式：时间戳 + 级别 + 消息
+# （search / download / credit_farm / transcript 四个 CLI 用同一个串）
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+
 
 def _configure_console_encoding() -> None:
     """Windows 命令行下保持中文 UTF-8 输出。"""
@@ -109,10 +113,7 @@ def _report(result: AudioDownloadResult | VideoDownloadResult) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """命令行入口。返回进程退出码。"""
     _configure_console_encoding()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.video:
@@ -123,7 +124,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.no_cookie and not cookie:
         print(
             "[提示] 没取到登录凭证，本次按未登录状态下载；"
-            "要扫码入池请用 bili_tools.credit_farm --login-one",
+            "要扫码入池请用 python -m bili_tools.credit_farm --login-one <号名>",
             file=sys.stderr,
         )
 
@@ -148,7 +149,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "请先在项目根目录完成安装（pip install -e .）",
             file=sys.stderr,
         )
-        return 2
+        return 3  # 与 transcript 一致的「环境缺依赖」退出码
     except Exception as exc:  # noqa: BLE001 - CLI 顶层兜底，报清楚不抛栈
         print(f"[失败] 下载未完成: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

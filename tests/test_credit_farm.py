@@ -794,6 +794,7 @@ def test_cli_check_empty_pool_hints_login(
     assert exit_code == 0
     assert "池里还没有账号" in out
     assert "--login-one" in out
+    assert "python -m bili_tools.credit_farm --login-one" in out  # 完整命令，可直接敲
 
 
 def test_cli_login_one_creates_pool_entry_without_printing_secret(
@@ -856,6 +857,7 @@ def test_cli_login_one_reissued_qr_also_dual_channel(
     assert "[1/3]" in out and "[2/3]" in out
     assert out.count("终端字符码") == 2  # 两张码都打了字符码
     assert out.count("图片码") == 2  # 两张码都打了 PNG 路径
+    assert "python -m bili_tools.credit_farm --check" in out  # 收尾提示可直接敲
 
 
 def test_cli_login_one_terminal_render_failure_falls_back_to_png(

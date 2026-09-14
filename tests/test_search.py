@@ -1,6 +1,6 @@
 """搜索模块测试：全 mock，零网络请求、零付费调用。
 
-覆盖：拉黑词预检、LLM 定词（fail-open 与降级记录）、--auto 换词判定、
+覆盖：拉黑词预检、LLM 选词（fail-open 与降级记录）、--auto 换词判定、
 过滤/去重/排序、粉丝数补齐、产物结构与 CLI 行为。
 
 异步入口统一用 ``asyncio.run`` 驱动，测试只依赖 pytest 本体。
@@ -212,7 +212,7 @@ def test_blocklist_missing_file_is_empty(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# LLM 定词（probe）
+# LLM 选词（probe）
 # ---------------------------------------------------------------------------
 
 
@@ -603,7 +603,10 @@ def test_cli_writes_json_and_reports_degradation(tmp_path: Path, monkeypatch, ca
     assert payload["stats"]["final_count"] == 2
     assert "降级必报" in captured.err
     assert "没有大模型参与" in captured.err
+    assert "智能选词" in captured.err  # 术语与 SKILL.md 口径一致（不叫「智能定词」）
     assert "video_id" not in captured.out  # 产物落文件，终端不重复整份 JSON
+    # 凭证提示必须是可直接敲的完整命令（无 console_scripts，缺 python -m 就是 command not found）
+    assert "python -m bili_tools.credit_farm --login-one" in captured.err
 
 
 def test_cli_requires_keyword(capsys):
@@ -623,8 +626,10 @@ def test_cli_reports_missing_engine(monkeypatch, capsys):
     )
 
     code = cli.main(["职场干货"])
-    assert code == 2
-    assert "搜索引擎组件缺失" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert code == 3  # 环境缺依赖的退出码（与 transcript 一致）
+    assert "搜索引擎组件缺失" in err
+    assert "pip install -e ." in err
 
 
 # ---------------------------------------------------------------------------

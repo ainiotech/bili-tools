@@ -1,12 +1,12 @@
 """关键词搜索主链（``python -m bili_tools.search`` 的引擎）。
 
-链路：拉黑词预检 → 样本搜索 → 可选 LLM 定词（fail-open）→ 正式搜索 →
+链路：拉黑词预检 → 样本搜索 → 可选 LLM 选词（fail-open）→ 正式搜索 →
 短视频/陈旧低播放过滤 → 去重 → 相关度排序 → UP 主粉丝数补齐。
 
 产物 JSON 结构固定为 ``{"stats": {...}, "videos": [...]}``（旧 skill 说明书的
 格式契约，下游筛选/时段分析直接喂）。
 
-**降级必报**：LLM 定词是可选环节，未配置模型 key 或调用失败时都沿用原词继续，
+**降级必报**：LLM 选词是可选环节，未配置模型 key 或调用失败时都沿用原词继续，
 但 ``stats.probe_skipped`` / ``stats.probe_error`` / ``stats.probe_skip_reason``
 会如实记录；交付时必须向用户明说「这一步没有大模型参与」，不许当正常结果悄悄交付。
 
@@ -160,10 +160,10 @@ async def keyword_search(
         max_results: 最大结果数。
         auto: 是否自动采用首选候选词（还需经判定模型复核方向）。
         cookie: B 站凭证；空串时适配器按未登录处理。
-        llm_callable: 注入的模型 callable；None 时定词环节跳过并如实记录。
+        llm_callable: 注入的模型 callable；None 时选词环节跳过并如实记录。
         adapter: 注入的适配器（测试用）；None 时按 cookie 惰性创建。
         blocklist: 拉黑表；None 时用包内默认表。
-        sample_size: 样本搜索条数（喂给定词环节）。
+        sample_size: 样本搜索条数（喂给选词环节）。
         min_duration: 最低时长（秒），低于则过滤。
         stale_days: 陈旧天数阈值。
         stale_min_views: 陈旧视频最低播放量阈值。
@@ -172,7 +172,7 @@ async def keyword_search(
         fans_budget_seconds: 粉丝补齐总时限预算（秒）。
         fans_per_author_timeout: 粉丝补齐每作者超时（秒）；None 只受总预算约束。
         known_fans: 已知粉丝映射（跨 run 缓存），补查前先应用。
-        max_candidates: 定词环节最多采纳的候选词数。
+        max_candidates: 选词环节最多采纳的候选词数。
 
     Returns:
         SearchResult：``videos`` 为最终清单，``stats`` 记录全链路统计与降级信息。
@@ -205,18 +205,18 @@ async def keyword_search(
         stats.sample_count = len(sample_videos)
         titles = [v.title for v in sample_videos]
 
-        # 3. LLM 定词（可选，fail-open）
+        # 3. LLM 选词（可选，fail-open）
         candidates: list[ProbeCandidate] = []
         if llm_callable is None:
             stats.probe_skipped = True
-            stats.probe_skip_reason = "未配置大模型（缺 key 或 base_url），定词环节未参与"
-            logger.info("未配置大模型，定词环节跳过")
+            stats.probe_skip_reason = "未配置大模型（缺 key 或 base_url），选词环节未参与"
+            logger.info("未配置大模型，选词环节跳过")
         elif not sample_videos:
             stats.probe_skipped = True
             stats.probe_skip_reason = (
-                "样本搜索无结果，没有可交给大模型的素材，定词环节未参与"
+                "样本搜索无结果，没有可交给大模型的素材，选词环节未参与"
             )
-            logger.info("样本搜索无结果，定词环节跳过")
+            logger.info("样本搜索无结果，选词环节跳过")
         else:
             try:
                 probe_result = await probe_keyword_titles(
@@ -224,7 +224,7 @@ async def keyword_search(
                 )
                 if probe_result.error:
                     stats.probe_error = probe_result.error
-                    logger.info("定词环节失败（沿用原词）: %s", probe_result.error)
+                    logger.info("选词环节失败（沿用原词）: %s", probe_result.error)
                 else:
                     stats.probe_summary = probe_result.summary
                     stats.probe_ambiguous = probe_result.ambiguous
@@ -239,9 +239,9 @@ async def keyword_search(
                         logger.info("关键词被判定敏感（仅标记，继续搜索）: %s", reason)
             except Exception as exc:  # noqa: BLE001 - fail-open：沿用原词
                 stats.probe_error = str(exc)
-                logger.warning("定词环节异常（沿用原词）: %s", exc)
+                logger.warning("选词环节异常（沿用原词）: %s", exc)
 
-        # 4. 定词：--auto 采用首选候选词（还需判定模型确认方向未跑偏），否则沿用原词
+        # 4. 选词：--auto 采用首选候选词（还需判定模型确认方向未跑偏），否则沿用原词
         final_keyword = keyword
         if auto and candidates:
             candidate_word = candidates[0].word
@@ -251,7 +251,7 @@ async def keyword_search(
                 stats.rewrite_reason = "改写词命中拉黑表，拒绝采用"
                 logger.warning("候选词命中拉黑表，回退原词")
             else:
-                # candidates 非空 ⇒ 定词环节已跑通 ⇒ llm_callable 必非空
+                # candidates 非空 ⇒ 选词环节已跑通 ⇒ llm_callable 必非空
                 assert llm_callable is not None
                 review_result = await review_rewrites(
                     keyword,

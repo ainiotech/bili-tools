@@ -6,7 +6,7 @@
 
 凭证：环境变量 ``BILI_COOKIE`` 优先，其次本地凭证池轮转（``--credentials-file``
 可指定池文件）。命令与日志不出现 cookie 明文。
-模型：``NEWAPI_KEY`` + ``NEWAPI_BASE``（可选 ``LLM_MODEL``）配置齐全才启用定词
+模型：``NEWAPI_KEY`` + ``NEWAPI_BASE``（可选 ``LLM_MODEL``）配置齐全才启用选词
 环节，缺配置时照常用原词搜索，并在 stderr 与产物 stats 里如实标注「这一步没有
 大模型参与」。
 """
@@ -35,6 +35,10 @@ from .searcher import (
 
 logger = logging.getLogger(__name__)
 
+# 用户可见日志统一格式：时间戳 + 级别 + 消息
+# （search / download / credit_farm / transcript 四个 CLI 用同一个串）
+LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+
 DEFAULT_MODEL = "insight_llm"
 _LLM_TIMEOUT_SECONDS = 60.0
 
@@ -54,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m bili_tools.search",
         description=(
-            "按关键词搜 B 站视频：拉黑词预检 -> 样本搜索 -> （可选）大模型定词 "
+            "按关键词搜 B 站视频：拉黑词预检 -> 样本搜索 -> （可选）大模型选词 "
             "-> 正式搜索 -> 过滤排序 -> 补齐 UP 主粉丝数"
         ),
     )
@@ -202,9 +206,9 @@ def create_llm_callable(
     *,
     timeout: float = _LLM_TIMEOUT_SECONDS,
 ) -> LLMCallable | None:
-    """创建 async LLM callable；缺 key 或 base_url 时返回 None（定词环节跳过）。"""
+    """创建 async LLM callable；缺 key 或 base_url 时返回 None（选词环节跳过）。"""
     if not (api_key or "").strip() or not (base_url or "").strip():
-        logger.info("未配置大模型（缺 key 或 base_url），定词环节将跳过")
+        logger.info("未配置大模型（缺 key 或 base_url），选词环节将跳过")
         return None
 
     key = api_key.strip()
@@ -242,13 +246,13 @@ def _print_summary(result: SearchResult) -> None:
 
     if stats.probe_skipped:
         print(
-            "[降级必报] 智能定词这一步没有大模型参与，用的是你的原词"
+            "[降级必报] 智能选词这一步没有大模型参与，用的是你的原词"
             f"（原因：{stats.probe_skip_reason}）",
             file=sys.stderr,
         )
     if stats.probe_error:
         print(
-            f"[降级必报] 智能定词调用失败，已沿用你的原词继续（原因：{stats.probe_error}）",
+            f"[降级必报] 智能选词调用失败，已沿用你的原词继续（原因：{stats.probe_error}）",
             file=sys.stderr,
         )
     if stats.final_keyword != stats.keyword and not stats.rewrite_rejected:
@@ -281,10 +285,7 @@ def _write_result(result: SearchResult, output_path: str) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """命令行入口。返回进程退出码。"""
     _configure_console_encoding()
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.keyword:
@@ -303,7 +304,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not cookie:
             print(
                 "[提示] 没取到登录凭证，本次按未登录状态搜索（结果可能更少）；"
-                "要扫码入池请用 bili_tools.credit_farm --login-one",
+                "要扫码入池请用 python -m bili_tools.credit_farm --login-one <号名>",
                 file=sys.stderr,
             )
 
@@ -335,7 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "请先在项目根目录完成安装（pip install -e .）",
             file=sys.stderr,
         )
-        return 2
+        return 3  # 与 transcript 一致的「环境缺依赖」退出码
     except Exception as exc:  # noqa: BLE001 - CLI 顶层兜底，报清楚不抛栈
         print(f"[失败] 搜索未完成: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

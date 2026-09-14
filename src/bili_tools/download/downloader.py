@@ -26,7 +26,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import aiohttp
+try:
+    import aiohttp
+except ImportError:  # 运行期依赖：缺失时不阻断模块导入，真用到时给中文 ImportError
+    aiohttp = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -167,9 +170,103 @@ def is_permanent_failure(error: str | None, markers: list[str]) -> bool:
     return any(marker in error for marker in markers)
 
 
+# 底层英文报错 -> 用户能看懂的人话（按顺序匹配，具体规则在前）。
+# 命中即只给中文；英文原文一律进 DEBUG 日志，不糊到用户脸上。
+_ERROR_HUMAN_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("缺少 yt-dlp", "No module named 'yt_dlp'"),
+        "缺少 yt-dlp（下载备用通道依赖），请先在项目根目录完成安装（pip install -e .）",
+    ),
+    (
+        ("KeyError('bvid')", 'KeyError("bvid")', "Unsupported URL", "not a valid URL"),
+        "这不是有效的 B 站视频编号或链接（BV 号或完整 URL），请检查后重试",
+    ),
+    (
+        (
+            "Sign in to confirm",
+            "login required",
+            "Login required",
+            "需要登录",
+            "账号未登录",
+            "-101",
+            "大会员",
+        ),
+        "该视频需要登录 B 站账号（或大会员）才能下载，请先扫码入池："
+        "python -m bili_tools.credit_farm --login-one <号名>",
+    ),
+    (
+        (
+            "deleted or geo-restricted",
+            "视频已删除",
+            "稿件不可见",
+            "啥都木有",
+            "视频不存在",
+            "-404",
+            "62002",
+            "62004",
+        ),
+        "视频不存在、已删除或不可见，请确认编号或链接是否正确",
+    ),
+    (
+        ("HTTP Error 412", "HTTP Error 403", "-412", "请求被拦截", "risk control"),
+        "请求被 B 站风控拦截（多半是访问太频繁），请稍后重试或换个网络",
+    ),
+    (
+        (
+            "Unable to download webpage",
+            "ConnectionError",
+            "timed out",
+            "Timeout",
+            "Temporary failure in name resolution",
+            "HTTP Error",
+            "Connection reset",
+            "Remote end closed connection",
+            "SSL",
+        ),
+        "连接 B 站失败（网络超时或中断），请检查网络后重试",
+    ),
+)
+
+# 规则都没命中时的兜底：照样说人话，不回吐英文原文
+_YTDLP_UNKNOWN_ERROR = "下载失败：B 站没有返回可用的视频流（原因未能自动识别），请稍后重试"
+
+
+def humanize_download_error(message: str | None) -> str:
+    """把底层英文报错转成人话；规则都没命中时给通用中文说明。
+
+    英文原文不丢：由调用方写进 DEBUG 日志（``logger.debug``），
+    用户可见的错误信息里只有中文。
+    """
+    text = (message or "").strip()
+    for markers, human in _ERROR_HUMAN_RULES:
+        if any(marker in text for marker in markers):
+            return human
+    return _YTDLP_UNKNOWN_ERROR
+
+
 # ---------------------------------------------------------------------------
 # yt-dlp 路径
 # ---------------------------------------------------------------------------
+
+
+class _YtDlpLogger:
+    """yt-dlp 自己的输出出口（进度/告警/报错原文）一律降到 DEBUG 日志。
+
+    不接这个出口时 yt-dlp 会直接往 stderr 打英文（如
+    ``ERROR: Unsupported URL: ...``），新手看到的是「要去 yt-dlp 报 bug」。
+    """
+
+    def debug(self, message: str) -> None:
+        logger.debug("yt-dlp: %s", message)
+
+    def info(self, message: str) -> None:
+        logger.debug("yt-dlp: %s", message)
+
+    def warning(self, message: str) -> None:
+        logger.debug("yt-dlp: %s", message)
+
+    def error(self, message: str) -> None:
+        logger.debug("yt-dlp: %s", message)
 
 
 def _run_yt_dlp(
@@ -201,6 +298,8 @@ def _run_yt_dlp(
         },
         "quiet": True,
         "no_warnings": True,
+        # 输出全部改走本模块日志：英文原文只落 DEBUG，不进用户终端
+        "logger": _YtDlpLogger(),
         "retries": 3,
         "fragment_retries": 3,
         # 只下当前条目，避免合集/分 P URL 误下整个播放列表
@@ -322,12 +421,13 @@ def _download_audio_via_ytdlp(
             )
         except Exception as exc:  # noqa: BLE001 - 下载失败按结果返回，不抛
             message = f"{type(exc).__name__}: {exc}"
+            logger.debug("yt-dlp 音频下载失败原文: %s", message)
+            error = humanize_download_error(message)
             if is_permanent_failure(message, markers):
-                return AudioDownloadResult(
-                    success=False, error=f"永久失败: {message}"
-                )
-            logger.warning("yt-dlp 音频下载失败: %s", message)
-            return AudioDownloadResult(success=False, error=message)
+                logger.info("命中永久失败标记，不再重试: %s", error)
+            else:
+                logger.warning("yt-dlp 音频下载失败: %s", error)
+            return AudioDownloadResult(success=False, error=error)
 
         video_id = str(info.get("id", "audio"))
         downloaded = _find_downloaded_file(temp_dir, video_id)
@@ -376,12 +476,13 @@ def _download_video_impl(
             )
         except Exception as exc:  # noqa: BLE001 - 下载失败按结果返回，不抛
             message = f"{type(exc).__name__}: {exc}"
+            logger.debug("yt-dlp 视频下载失败原文: %s", message)
+            error = humanize_download_error(message)
             if is_permanent_failure(message, markers):
-                return VideoDownloadResult(
-                    success=False, error=f"永久失败: {message}"
-                )
-            logger.warning("yt-dlp 视频下载失败: %s", message)
-            return VideoDownloadResult(success=False, error=message)
+                logger.info("命中永久失败标记，不再重试: %s", error)
+            else:
+                logger.warning("yt-dlp 视频下载失败: %s", error)
+            return VideoDownloadResult(success=False, error=error)
 
         video_id = str(info.get("id", "video"))
         downloaded = _find_downloaded_file(temp_dir, video_id)
@@ -425,7 +526,13 @@ async def _download_stream_once(
 
     Returns:
         ``(是否成功, 错误描述, HTTP 状态码)``；状态码仅在非 200 时有值。
+
+    本机缺 aiohttp 时抛中文 ``ImportError``（上抛给 CLI 统一成「exit 3 +
+    提示 pip install -e .」），不当成下载失败吞掉。
     """
+    if aiohttp is None:  # 缺运行期依赖：给中文说明，交给 CLI 转退出码
+        raise ImportError("缺少 aiohttp（下载音频流组件依赖）")
+
     try:
         timeout = aiohttp.ClientTimeout(
             total=direct_total_timeout(duration),
