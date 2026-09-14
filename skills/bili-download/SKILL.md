@@ -18,7 +18,7 @@ description: bili-tools（B站工具箱）成员之一。把 B 站（bilibili）
 ## 前提
 
 - 引擎已安装：`pip install -e .` 装好后命令在**任何目录**可跑；未安装时须在**仓库根目录**临时指定代码位置——Git Bash / macOS / Linux：`PYTHONPATH=src python -m bili_tools.download ...`；Windows PowerShell：`$env:PYTHONPATH="src"; python -m ...`；Windows CMD：`set PYTHONPATH=src&& python -m ...`。装没装好可用 `python -m bili_tools.download --help` 验证（能打印参数表即在）。缺依赖会退出码 3 并给中文提示。
-- 凭证：工具自己按顺序取——环境变量 `BILI_COOKIE` 优先；其次从本地凭证池轮转取一个可用号。**未显式指定时，池文件的默认探测顺序是「`.env` 的 `BILI_CREDENTIALS_FILE` > 命令运行目录下的 `.data/bili_cookies.json`（存在即优先）> 仓库根目录的 `.data/bili_cookies.json`」**（`--login-one` 扫码默认写入的是仓根那份；跨目录跑又要求同池时显式 `--credentials-file <仓根>/.data/bili_cookies.json`）。取不到会以未登录状态尝试下载（公开视频通常也能下，会员/受限视频会失败）并打印提示。**命令与日志里永远不出现 cookie 明文。**
+- 凭证：工具自己按真实优先级取——**进程环境变量** `BILI_COOKIE` > `--credentials-file` > **进程环境变量** `BILI_CREDENTIALS_FILE` > 命令**运行目录**下的 `.data/bili_cookies.json`（存在即优先）> **仓库根目录** `.data/bili_cookies.json`（`--login-one` 扫码默认写这份）。⚠️ **本命令不读 `.env` 文件**：`BILI_COOKIE`/`BILI_CREDENTIALS_FILE` 只认终端导出的进程环境变量，`BILIBILI_COOKIE` 也不认；跨目录跑又要求同池时显式 `--credentials-file <仓根>/.data/bili_cookies.json`。取不到会以未登录状态尝试下载（公开视频通常也能下，会员/受限视频会失败）并打印提示。**命令与日志里永远不出现 cookie 明文。**
 - 需要 ffmpeg 做音频转码/合成：系统 PATH 里有 ffmpeg 即可，或用 `--ffmpeg-path` 指定路径。
 
 ## 怎么调
@@ -45,7 +45,7 @@ python -m bili_tools.download BV1DEMO0000x --audio-only -o downloads
 | `--full-video` | 下载整视频（默认就是这个行为，显式写出来更清楚，与 `--audio-only` 二选一） |
 | `--audio-format FMT` | 音频目标格式，默认 `m4a`（与原始流格式一致时跳过转码） |
 | `-o/--output DIR` | 输出目录，默认当前目录 |
-| `--credentials-file PATH` | 本地凭证池文件路径。不指定时按 `.env` 的 `BILI_CREDENTIALS_FILE` > 运行目录 `.data/bili_cookies.json`（存在即用）> 仓根 `.data/bili_cookies.json` 依次取池 |
+| `--credentials-file PATH` | 本地凭证池文件路径。不指定该参数时按 进程环境变量 `BILI_CREDENTIALS_FILE` > 运行目录 `.data/bili_cookies.json`（存在即用）> 仓根 `.data/bili_cookies.json` 依次取池；本命令不读 `.env`，环境变量只认终端导出的进程值 |
 | `--no-cookie` | 不使用任何凭证（公开视频通常也能下，受限视频会失败） |
 | `--no-direct-link` | 跳过高清直链路径，直接用 yt-dlp 下载（排障用） |
 | `--ffmpeg-path PATH` | ffmpeg 可执行文件路径（默认从 PATH 找；缺失时保留原始格式） |

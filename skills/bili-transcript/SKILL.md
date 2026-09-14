@@ -18,7 +18,7 @@ description: bili-tools（B站工具箱）成员之一。把 B 站视频单个/�
 - 引擎已安装：`pip install -e .` 装好后命令在**任何目录**可跑；未安装时须在**仓库根目录**临时指定代码位置——Git Bash / macOS / Linux：`PYTHONPATH=src python -m bili_tools.transcript ...`；Windows PowerShell：`$env:PYTHONPATH="src"; python -m ...`；Windows CMD：`set PYTHONPATH=src&& python -m ...`。装没装好可用 `python -m bili_tools.transcript --help` 验证（能打印参数表即在）。缺依赖（如 httpx）会退出码 3 并给中文提示，不会甩裸 traceback。
 - 仓根 `.env` 决定哪些路线可走（`cp .env.example .env` 后按需填；缺什么会怎样见「成本」表和主入口 skill 的配置引导）。注意：付费级**只凭 `NEWAPI_KEY` 存在就装配**，`NEWAPI_BASE` 留空不会禁用它们，只会让请求打到代码默认地址（识别→本机 `http://127.0.0.1:3000/v1`、校对→`https://api.openai.com/v1`，后者若接受你的 key 会真实计费），`--check` 红灯只是提示不拦运行——配了 key 必须同时配 base，零费用唯一保证是 `--free-only`。另：听音识别对网关有超出文本兼容的音频要求（音频以 `data:audio/*` 放 `image_url` 块、需网关转 Gemini inline_data），公开托管网关未经本项目端到端验证，详见 SETUP 第 2 节。
 - 没字幕的视频走识别时需要 ffmpeg 切片长音频：系统 PATH 里有即可，或 `.env` 里 `BILI_TRANSCRIBE_FFMPEG` 指定其路径。
-- 凭证：工具自己按顺序取——`--cookie-file` 指定的池 > 仓根 `.data/bili_cookies.json` 凭证池轮转取号（固定仓根，**不**像搜索/下载那样先看运行目录）> 环境变量 `BILI_COOKIE`/`BILIBILI_COOKIE` > 未登录（会打印风控警告）。**命令与日志里永远不出现 cookie 明文。**
+- 凭证：工具自己按真实优先级取——`--cookie-file` 指定的池 > **仓根** `.data/bili_cookies.json` 凭证池轮转取号（固定仓根，**不**像搜索/下载那样先看运行目录）> **进程环境变量** `BILI_COOKIE` > **进程环境变量** `BILIBILI_COOKIE` > 未登录（会打印风控警告）。⚠️ 取号发生在 `.env` 注入之前，**`.env` 里配 `BILI_COOKIE`/`BILIBILI_COOKIE` 对本命令无效**，应急 cookie 只能在当前终端导出（PowerShell `$env:BILI_COOKIE = '<你的cookie串>'`；CMD `set BILI_COOKIE=<你的cookie串>`；Git Bash `export BILI_COOKIE='<你的cookie串>'`）。**命令与日志里永远不出现 cookie 明文。**
 
 ## 怎么调
 

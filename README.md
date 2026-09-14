@@ -19,9 +19,20 @@
 
 ## 安装（三步）
 
-要求 Python 3.10+：克隆仓库 → 建虚拟环境 → 安装依赖。按你的终端选一整段，**整段复制**执行：
+要求 Python 3.10+：克隆仓库 → 建虚拟环境 → 安装依赖。按你的终端选对应的一段，**整段复制**执行（注意 Windows 与 macOS/Linux 的激活脚本路径不同）：
 
-Git Bash / macOS / Linux：
+Windows Git Bash：
+
+```bash
+git clone https://github.com/ainiotech/bili-tools.git
+cd bili-tools
+python -m venv .venv
+source .venv/Scripts/activate
+pip install -e .
+cp .env.example .env
+```
+
+macOS / Linux：
 
 ```bash
 git clone https://github.com/ainiotech/bili-tools.git
@@ -71,7 +82,7 @@ python -m bili_tools.credit_farm --check              # 逐号在线校验（免
 
 号名（`mybili`）随便起；以后号过期，重复第一条命令同名扫码即可更新。完整小白版步骤（为什么扫、扫哪个、在哪确认、失败怎么办）见 [docs/SETUP.md](docs/SETUP.md) 第 1 节。
 
-> 取号路径的小差异：扫码写入和转写（transcript）、扫码（credit_farm）命令读的固定是**仓根** `.data/bili_cookies.json`；但**搜索/下载**两条命令会先看命令运行目录下有没有 `.data/bili_cookies.json`（有就优先用），没有才回退仓根。在任意目录跑命令又要求全家用同一个号池时，统一在仓库根目录执行，或显式传 `--credentials-file`（搜索/下载）/`--cookie-file`（转写）。
+> 取号路径逐命令不同（与代码对齐）：扫码（credit_farm）`--file` > **仓根** `.data/bili_cookies.json`（扫码默认写这份）；转写（transcript）`--cookie-file` > 仓根池（固定仓根）> 进程 `BILI_COOKIE` > 进程 `BILIBILI_COOKIE`；搜索/下载 进程 `BILI_COOKIE` > `--credentials-file` > 进程 `BILI_CREDENTIALS_FILE` > **运行目录 `.data/bili_cookies.json`（存在即优先）** > 仓根池。跨目录跑又要求同一号池时：统一在仓库根目录执行，或显式传参——**写进 `.env` 对这些凭证项无效**（详见 SETUP 第 1 节）。
 
 ## 快速上手（三条命令）
 
@@ -97,7 +108,7 @@ python -m bili_tools.transcript BV1DEMO0000x
 
 - `NEWAPI_KEY` / `NEWAPI_BASE`：大模型网关（没字幕视频的识别、逐字稿校对、搜索智能选词共用；**两个要一起配**）
 - `SILICONFLOW_API_KEY`：备用识别方案（免费额度）
-- `BILI_COOKIE` / `BILIBILI_COOKIE`：应急 cookie（正常用法是扫码入池，一般用不到）
+- B 站 cookie / 池文件路径**不是 `.env` 变量**：正常用法扫码入池（`.env` 里一行都不用填）；应急 cookie（进程环境变量 `BILI_COOKIE`）与自定义池路径（`--credentials-file`/`--cookie-file`/`--file` 参数）的生效方式与逐命令优先级见 [docs/SETUP.md](docs/SETUP.md) 第 1 节——把这些写进 `.env` 不会被凭证逻辑读到
 - `BILI_TRANSCRIBE_FFMPEG`：ffmpeg 路径（没字幕的长音频切片用；留空自动找 PATH）
 
 ## 产品规矩

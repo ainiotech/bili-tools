@@ -12,10 +12,15 @@ cd bili-tools
 python -m venv .venv
 ```
 
-激活虚拟环境（按你的终端选一条）：
+激活虚拟环境（按你的终端**只选一条**，注意 Windows 与 macOS/Linux 的激活脚本路径不同）：
 
 ```bash
-# Git Bash / macOS / Linux
+# Windows Git Bash
+source .venv/Scripts/activate
+```
+
+```bash
+# macOS / Linux
 source .venv/bin/activate
 ```
 
@@ -109,12 +114,34 @@ python -m bili_tools.credit_farm --check
 
 逐号在线校验（只问 B 站「这个登录态还有效吗」，免费）。每个号看到「在线校验=通过」即完成。以后哪个号显示「在线校验=失败」（cookie 过期），重复 `--login-one <原号名>` 同名扫码就是更新这个号。
 
-| 变量 | 作用 | 不填会怎样 |
+| 变量 | 作用 | 注意 |
 | --- | --- | --- |
-| （无需填）`BILI_COOKIE` / `BILIBILI_COOKIE` | 应急 cookie，仅「池里没号/池取不到号」时生效 | 不配没事，只要扫码入了池 |
-| `BILI_CREDENTIALS_FILE` | 给**搜索/下载**两条命令指定池文件路径（转写与扫码命令不读它） | 留空按下条取号顺序找默认池 |
+| `BILI_COOKIE`（**进程环境变量**） | 应急 cookie，仅「池里没号/池取不到号」时兜底 | **写进 `.env` 不会生效**：search/download 取凭证时不读 `.env`，transcript 的取号时机也早于 `.env` 注入。要应急只能在当前终端导出（见下方语法）或用各命令的池文件参数。`BILIBILI_COOKIE` 这个旧名只有 transcript 认 |
+| `BILI_CREDENTIALS_FILE`（**进程环境变量**） | 给 search/download 指定池文件路径 | 同样**只认终端导出的进程值、`.env` 里配了无效**；transcript 与 credit_farm 不读它（用 `--cookie-file` / `--file` 参数） |
 
-> **取号路径的小注意**（四个命令不完全一样）：扫码（credit_farm）和转写（transcript）固定读写/读取**仓根** `.data/bili_cookies.json`；而搜索（search）和下载（download）会**先看命令运行目录下有没有 `.data/bili_cookies.json`（有就优先用它）**，没有才回退仓根。如果你习惯在任意目录跑命令、又要保证四个命令永远用同一个号池，要么统一在仓库根目录执行，要么给 search/download 显式传 `--credentials-file <仓根>/.data/bili_cookies.json`、给 transcript 传 `--cookie-file`。
+当前终端导出应急环境变量的语法（值替换成你自己的，**别贴进聊天**；关闭终端即失效）：
+
+```bash
+# Windows Git Bash / macOS / Linux
+export BILI_COOKIE='<你的cookie串>'
+```
+
+```powershell
+# Windows PowerShell
+$env:BILI_COOKIE = '<你的cookie串>'
+```
+
+```bat
+:: Windows CMD
+set BILI_COOKIE=<你的cookie串>
+```
+
+> **四条命令的取号优先级不一样**（与代码逐条对齐）：
+> - **扫码（credit_farm）**：`--file` 指定的池 > 仓根 `.data/bili_cookies.json`（扫码默认写仓根这份）；
+> - **转写（transcript）**：`--cookie-file` 指定的池 > **仓根** `.data/bili_cookies.json`（固定仓根，不看运行目录）> 进程 `BILI_COOKIE` > 进程 `BILIBILI_COOKIE`；
+> - **搜索 / 下载（search / download）**：进程 `BILI_COOKIE` > `--credentials-file` > 进程 `BILI_CREDENTIALS_FILE` > **运行目录下的 `.data/bili_cookies.json`（存在即优先）** > 仓根 `.data/bili_cookies.json`。
+>
+> 也就是说，从非仓库根目录跑 search/download 时，若那个目录下恰好有个 `.data/bili_cookies.json`，会被优先使用——可能不是你扫码入池的那份。想保证四个命令永远同一个号池：**统一在仓库根目录执行**，或显式传参（search/download 用 `--credentials-file <仓根>/.data/bili_cookies.json`、transcript 用 `--cookie-file`）。**不要用 `.env` 来解决这件事，它对此无效。**
 
 ## 2. 大模型网关：`NEWAPI_KEY` + `NEWAPI_BASE`（重点，决定「没字幕的视频」和「校对」能不能用）
 
@@ -145,7 +172,7 @@ NEWAPI_BASE=https://api.siliconflow.cn/v1
 LLM_MODEL=deepseek-ai/DeepSeek-V3.2
 ```
 
-5. **保存后跑 `python -m bili_tools.transcript --check`**：「大模型校对」级绿灯、且探测地址是你填的 base，即文本环节配好了（绿灯含义的边界见「配完验证」）。
+5. **保存后跑 `python -m bili_tools.transcript --check`**：这只是**网关连通性通过**（探测地址是你填的 base、网关应答 2xx＝地址可达+key 被接受）。`--check` 不会读取或核对 `LLM_MODEL`，**绿灯不证明该模型存在、有权限或可调用**——文本模型是否真的可用，以第一次实际文本调用（第一次跑转写的校对、或一次搜索选词）成功为准，不要在这一步就把「文本环节」称为配置完成（绿灯的边界口径详见「配完验证」）。
 
 要点：**`NEWAPI_BASE` 一般以 `/v1` 结尾**（服务商给的「接口地址 / Base URL」直接抄，工具会自动拼 `/chat/completions` 和 `/models`）；`LLM_MODEL` 必须填你网关列表里真实存在的模型名（搜索选词共用这个变量）。**本项目与任何网关服务商无隶属、合作或利益关系**，计费按调用、金额通常几分钱级，开通与充值由你自主决定并承担服务风险。
 
@@ -214,7 +241,7 @@ python -m bili_tools.transcript --check
 
 - **凭证池号数与每号「在线校验=通过/失败」**：失败就按第 1 节重新扫码补号；
 - **大模型网关连通性**：会打出实际探测的地址（`NEWAPI_BASE` 没配时打默认本机地址并给警告）。**只有网关应答正常（HTTP 2xx）该级才亮绿**；`401/403`＝网关通了但 key 被拒（核对 `NEWAPI_KEY`），`5xx`＝网关服务异常，连不上＝地址不对或网络不通——红字都会带实际地址，照着改 `.env` 再复跑。两个口径边界必须知道：**绿灯只代表「地址可达、key 被网关接受」这一连通性结论**，不证明你填的模型名存在、更不证明它支持音频——听音识别是否可用以实跑一条没字幕视频为准；**红灯只是提示，不阻止正式运行**（只要 `NEWAPI_KEY` 配了，付费级照样装配、照样可能发起付费调用），确认零费用要靠 `--free-only`；
-- **各转写级「可用 / 不可用（缺什么）」**：CC 字幕级看池里有没有在线号；没配任何 key 时付费级显示不可用属正常。
+- **各转写级「可用 / 不可用（缺什么）」**：这里的「可用」只是**配置+连通性层面的静态状态**（对应 key 配没配、网关探测是否 2xx），不是模型能力验证——CC 字幕级看池里有没有在线号；没配任何 key 时付费级显示不可用属正常；显示「可用」的级也以第一次真实调用成功为最终判据。
 
 对照你打算用的能力，该绿的绿即可开工。
 

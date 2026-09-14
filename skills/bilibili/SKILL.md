@@ -35,9 +35,20 @@ python -m bili_tools.search --help
 
 能打印参数表 → 已安装，跳到配置检查。Windows 上 Python 命令通常是 `python`，macOS/Linux 上可能是 `python3`。
 
-**第 2 步：不在就装。** 先问用户仓库有没有克隆到本地（项目特征：目录下有 `pyproject.toml` 和 `skills/`）。没有则按用户终端选对应一段，**整段复制**带用户执行：
+**第 2 步：不在就装。** 先问用户仓库有没有克隆到本地（项目特征：目录下有 `pyproject.toml` 和 `skills/`）。没有则按用户终端选对应一段，**整段复制**带用户执行（注意 Windows 与 macOS/Linux 的激活脚本路径不同）：
 
-Git Bash / macOS / Linux：
+Windows Git Bash：
+
+```bash
+git clone https://github.com/ainiotech/bili-tools.git
+cd bili-tools
+python -m venv .venv
+source .venv/Scripts/activate
+pip install -e .
+cp .env.example .env
+```
+
+macOS / Linux：
 
 ```bash
 git clone https://github.com/ainiotech/bili-tools.git
@@ -82,7 +93,7 @@ copy .env.example .env
 python -m bili_tools.transcript --check
 ```
 
-自检会报告：本地凭证池里有几个号、每个号在线是否有效、**大模型网关是否可达**（配了 `NEWAPI_KEY` 才会探测；只有网关应答正常才给绿灯，key 被拒/网关异常/不可达都会亮红并打出实际使用的地址）、每一级转写能力（CC 字幕 / 大模型听音识别 / 硅基流动识别 / 大模型校对）当前可用还是不可用。
+自检会报告：本地凭证池里有几个号、每个号在线是否有效、**大模型网关是否可达**（配了 `NEWAPI_KEY` 才会探测；只有网关应答正常才给绿灯，key 被拒/网关异常/不可达都会亮红并打出实际使用的地址）、每一级转写能力（CC 字幕 / 大模型听音识别 / 硅基流动识别 / 大模型校对）当前可用还是不可用。**注意「可用」只是配置+连通性层面的静态状态**：`--check` 的网关探测只是一个免费 `GET /models`，不读取、也不验证你填的模型名是否存在/有权/支持音频——任何一级的最终可用性都以第一次实际调用成功为准；同理，红灯只是提示，不阻止正式运行。
 
 **第 2 步：对照下表，缺什么补什么。** 所有可选配置都在**仓根** `.env` 文件里（没有就复制 `.env.example` 改名为 `.env`——Git Bash `cp .env.example .env`、PowerShell `Copy-Item .env.example .env`、CMD `copy .env.example .env`，或资源管理器里复制后改名，再填）。**每一项留空会怎样，必须如实告诉用户，禁止把低质量结果当满配结果交付：**
 
