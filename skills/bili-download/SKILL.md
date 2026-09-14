@@ -1,6 +1,6 @@
 ---
 name: bili-download
-description: 把 B 站（bilibili）视频下载到本地文件：默认下载整个视频（画面+声音），加参数只抽音频（体积小，适合做播客素材）。当用户说「下载这个 B 站视频」「把这条链接存到本地」「下载 BV 号视频」「只要这个视频的音频/声音」「B站视频下载」「bilibili download」，想要的是视频或音频文件本身（而不是逐字稿文字）时使用。注意：要的是文字稿不要用本 skill——直接走 bili-transcript，它自己会取音频，不需要先下载。
+description: bili-tools（B站工具箱）成员之一。把 B 站（bilibili）视频下载到本地文件：默认下载整个视频（画面+声音），加参数只抽音频（体积小，适合做播客素材）。当用户说「下载这个 B 站视频」「把这条链接存到本地」「下载 BV 号视频」「只要这个视频的音频/声音」「B站视频下载」「bilibili download」，想要的是视频或音频文件本身（而不是逐字稿文字）时使用。注意：要的是文字稿不要用本 skill——直接走 bili-transcript，它自己会取音频，不需要先下载。
 ---
 
 # B站视频下载（bili-download）
@@ -17,23 +17,23 @@ description: 把 B 站（bilibili）视频下载到本地文件：默认下载�
 
 ## 前提
 
-- 项目仓库根目录，依赖已装（`pip install -e .`；未装则命令前加 `PYTHONPATH=src`）。
-- 凭证：工具自己按顺序取——环境变量 `BILI_COOKIE` 优先，其次从本地凭证池轮转取一个可用号（`--credentials-file` 可指定池文件，默认在当前目录 `.data/` 下探测），取不到会以未登录状态尝试下载（公开视频通常也能下，会员/受限视频会失败）并打印提示。**命令与日志里永远不出现 cookie 明文。**
+- 引擎已安装：`pip install -e .` 装好后命令在**任何目录**可跑；未安装时须在**仓库根目录**临时指定代码位置——Git Bash / macOS / Linux：`PYTHONPATH=src python -m bili_tools.download ...`；Windows PowerShell：`$env:PYTHONPATH="src"; python -m ...`；Windows CMD：`set PYTHONPATH=src&& python -m ...`。装没装好可用 `python -m bili_tools.download --help` 验证（能打印参数表即在）。缺依赖会退出码 3 并给中文提示。
+- 凭证：工具自己按顺序取——环境变量 `BILI_COOKIE` 优先，其次从本地凭证池轮转取一个可用号（默认池文件是**仓库根目录** `.data/bili_cookies.json`——`--login-one` 扫码写入的就是这里；`--credentials-file` 可显式指定），取不到会以未登录状态尝试下载（公开视频通常也能下，会员/受限视频会失败）并打印提示。**命令与日志里永远不出现 cookie 明文。**
 - 需要 ffmpeg 做音频转码/合成：系统 PATH 里有 ffmpeg 即可，或用 `--ffmpeg-path` 指定路径。
 
 ## 怎么调
 
-在仓库根目录执行：
+`BV1DEMO0000x` 为示例占位 BV 号（假号），换成你要下载的真实视频：
 
 ```bash
 # 下载整个视频（默认行为）到 downloads 目录
-python -m bili_tools.download BV1xx411c7mD -o downloads
+python -m bili_tools.download BV1DEMO0000x -o downloads
 
 # 给的是完整视频页链接也行
-python -m bili_tools.download "https://www.bilibili.com/video/BV1xx411c7mD" -o downloads
+python -m bili_tools.download "https://www.bilibili.com/video/BV1DEMO0000x" -o downloads
 
 # 只要音频（默认转 m4a）
-python -m bili_tools.download BV1xx411c7mD --audio-only -o downloads
+python -m bili_tools.download BV1DEMO0000x --audio-only -o downloads
 ```
 
 ## 参数
@@ -45,7 +45,7 @@ python -m bili_tools.download BV1xx411c7mD --audio-only -o downloads
 | `--full-video` | 下载整视频（默认就是这个行为，显式写出来更清楚，与 `--audio-only` 二选一） |
 | `--audio-format FMT` | 音频目标格式，默认 `m4a`（与原始流格式一致时跳过转码） |
 | `-o/--output DIR` | 输出目录，默认当前目录 |
-| `--credentials-file PATH` | 本地凭证池文件路径（默认在当前目录 `.data/` 下探测） |
+| `--credentials-file PATH` | 本地凭证池文件路径（默认用仓库根目录 `.data/bili_cookies.json`） |
 | `--no-cookie` | 不使用任何凭证（公开视频通常也能下，受限视频会失败） |
 | `--no-direct-link` | 跳过高清直链路径，直接用 yt-dlp 下载（排障用） |
 | `--ffmpeg-path PATH` | ffmpeg 可执行文件路径（默认从 PATH 找；缺失时保留原始格式） |
@@ -60,7 +60,7 @@ python -m bili_tools.download BV1xx411c7mD --audio-only -o downloads
 时长: <秒数> 秒
 ```
 
-失败时报「下载失败/下载未完成: <原因>」，退出码非 0。把文件路径和大小如实转述给用户；打印 `[注意]` 行时（例如没找到 ffmpeg、保留了原始音频格式）必须一并转述，这就是质量/形态信息，不许吞掉。
+失败时报「下载失败: <人话原因>」（例如给了无效 BV 号会直说「这不是有效的 B 站视频编号或链接（BV 号或完整 URL），请检查后重试」），退出码非 0。转述给用户的是**结论**——下到了哪个文件、多大、什么格式，不是终端输出的逐行复读；打印 `[注意]` 行时（例如没找到 ffmpeg、保留了原始音频格式）必须把这条质量/形态信息用人话带上，不许吞掉。
 
 ## 成本
 
@@ -71,7 +71,7 @@ python -m bili_tools.download BV1xx411c7mD --audio-only -o downloads
 下载失败且报错像登录/风控问题（受限、需登录、-352/-412）时：
 
 1. 先跑免费自检：`python -m bili_tools.transcript --check`，确认凭证池里哪个账号「在线校验=失败」；
-2. 号过期由用户本人手机扫码更新：`python -m bili_tools.credit_farm --login-one <原号名>`。命令同时打印终端可扫的字符二维码并保存图片（`.data/qrcode_<号名>_<第几张>.png`，文件名带张序，以命令输出里打印的图片路径为准）——用户在终端前就扫屏幕字符码；Agent 界面（能看图）就把 PNG 图片展示给用户扫；
+2. 号过期由用户本人手机扫码更新：`python -m bili_tools.credit_farm --login-one <原号名>`。命令同时打印终端可扫的字符二维码并保存图片（**仓根** `.data/qrcode_<号名>_<第几张>.png`，文件名带张序，以命令输出里打印的图片路径为准）——用户在终端前就扫屏幕字符码；Agent 界面（能看图）就把 PNG 图片展示给用户扫；扫完**必须在手机上点「确认登录」**才算成，每张码约 3 分钟有效、超时自动换码（最多 3 张）；
 3. 池里没号也可以先试 `--no-cookie` 下公开视频；
 4. 不要试图伪造或读取 cookie 内容。会员专属内容不要尝试绕过。
 
