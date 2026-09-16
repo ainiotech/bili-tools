@@ -1787,3 +1787,74 @@ def test_check_offline_when_probe_fails(
     assert "在线校验=失败" in out
     assert "受限（无在线凭证，大概率拿不到字幕轨）" in out
     assert "请让用户重新扫码补号" in out
+
+
+# --check 的 .env 定位行（M11）：完整路径 + 存在状态 + 复制模板提示
+
+
+def test_check_prints_env_path_when_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """.env 不存在（缺 key 场景）：打印完整绝对路径 + 「先复制模板」+ 三终端复制命令。"""
+    _patch_check_deps(monkeypatch)
+    monkeypatch.setattr(cli, "DEFAULT_ENV_FILE", tmp_path / ".env")
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"配置文件 .env：{tmp_path / '.env'}（不存在）" in out
+    assert "还没创建" in out and "先复制模板" in out
+    assert "cp .env.example .env" in out
+    assert "Copy-Item .env.example .env" in out
+    assert "copy .env.example .env" in out
+    assert "NEWAPI_KEY" in out and "NEWAPI_BASE" in out
+    # 位置靠前：.env 定位在凭证池文件行之前
+    assert out.index("配置文件 .env") < out.index("凭证池文件")
+
+
+def test_check_prints_env_path_when_exists(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """.env 存在（已配 key 场景）：定位行照打，提示打开编辑，绝不读取/打印文件内容。"""
+    _patch_check_deps(monkeypatch)
+    _patch_gateway_probe(monkeypatch, reachable=True, reason="HTTP 200")
+    env_file = tmp_path / ".env"
+    env_file.write_text("NEWAPI_KEY=fake-content-never-print\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "DEFAULT_ENV_FILE", env_file)
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"配置文件 .env：{env_file}（存在）" in out
+    assert "用编辑器打开这个文件" in out
+    assert "NEWAPI_KEY / NEWAPI_BASE" in out
+    # 文件内容一个字都不许上屏（key 只在探测头里用，不落输出）
+    assert "fake-content-never-print" not in out
+    assert FAKE_NEWAPI_KEY not in out
+
+
+def test_check_env_path_independent_of_cwd_and_same_as_repo_root(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """路径与 repo_root 同源、不依赖运行目录：换目录跑，打印的仍是仓根路径。"""
+    _patch_check_deps(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+
+    code = asyncio.run(cli.check_credentials(_args(check=True)))
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert f"配置文件 .env：{cli.REPO_ROOT / '.env'}" in out
+    # 与凭证池同源：两行打印的是同一个仓根（DEFAULT_COOKIE_FILE 就在 REPO_ROOT 下）
+    pool_line = next(line for line in out.splitlines() if "凭证池文件：" in line)
+    assert str(cli.DEFAULT_COOKIE_FILE) in pool_line
+    assert str(cli.REPO_ROOT / ".data") in pool_line
+
+
+def test_env_path_constant_matches_repo_root() -> None:
+    """常量口径：DEFAULT_ENV_FILE 就是 REPO_ROOT/.env，与凭证池同一来源。"""
+    assert cli.DEFAULT_ENV_FILE == cli.REPO_ROOT / ".env"
+    assert cli.DEFAULT_ENV_FILE.parent == cli.DEFAULT_COOKIE_FILE.parent.parent
