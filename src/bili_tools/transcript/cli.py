@@ -421,6 +421,9 @@ def _build_llm_callable() -> Any:
         logger.warning("大模型校对未配置：缺 NEWAPI_KEY（纠错稿=原稿，不中断转写）")
         return None
     try:
+        # 不传 timeout：LLMClient 构造时读环境变量 LLM_TIMEOUT 作默认超时
+        # （.env 里的值已在 build_components 里经 _load_env_into_environ 注入
+        # os.environ），未配置回退 60.0 秒。
         client = LLMClient(
             api_key=api_key,
             base_url=_env("NEWAPI_BASE") or LLM_DEFAULT_BASE_URL,
