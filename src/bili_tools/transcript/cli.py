@@ -19,9 +19,11 @@
   「纠错稿=原稿」（降级必报，不悄悄交付未经大模型校对的稿子）；
 - ``--free-only`` 是硬零费用档：强制只走 CC，且不装配大模型听音识别 /
   硅基流动识别 / 纠错；
-- ``--check`` 额外对用户自己的网关发一个免费 GET 探连通性（不可达时亮红灯并
-  打出实际使用的地址；NEWAPI_BASE 未配置时明确提示默认本机网关），输出一律用
-  人话名，不给用户看内部通道名；
+- ``--check`` 输出最前面打印仓根 ``.env`` 的完整绝对路径与存在状态（新用户
+  配网关的第一步就是找到并编辑这个文件；不存在时给出三终端复制模板命令；
+  只报路径，不读取、不打印文件里的任何值）；随后对用户自己的网关发一个免费
+  GET 探连通性（不可达时亮红灯并打出实际使用的地址；NEWAPI_BASE 未配置时
+  明确提示默认本机网关），输出一律用人话名，不给用户看内部通道名；
 - 运行期零件缺三方依赖（httpx 等）时按 exit 3 给中文人话提示，不裸 traceback；
 - GPU 烧钱档（AutoDL 等）本仓明令禁用，链路里没有该档。
 
@@ -88,6 +90,9 @@ DEFAULT_MAX_RESULTS = 10
 DEFAULT_CONCURRENCY = 12
 DEFAULT_COOKIE_FILE = REPO_ROOT / ".data" / "bili_cookies.json"
 FARM_STATE_FILE = REPO_ROOT / ".data" / "farm_state.json"
+# 仓根 .env：与凭证池同源（同一 REPO_ROOT，包定位、不依赖运行目录）。
+# 本 CLI 实际读配置用的就是这份文件；--check 只打印它的路径与存在性。
+DEFAULT_ENV_FILE = REPO_ROOT / ".env"
 
 # 走的路径属于付费通道（Gemini / 硅基）时的标记集合
 PAID_PATHS = frozenset(
@@ -127,7 +132,7 @@ def _env_dict() -> dict[str, str]:
     global _ENV_CACHE
     if _ENV_CACHE is None:
         load_dotenv = load_env_loader()
-        _ENV_CACHE = load_dotenv(REPO_ROOT / ".env")
+        _ENV_CACHE = load_dotenv(DEFAULT_ENV_FILE)
     return _ENV_CACHE
 
 
@@ -210,8 +215,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--check", action="store_true",
-        help="自检：凭证池号数/在线有效性、大模型网关连通性、各转写级可用性"
-             "（只调免费接口，不产生费用）",
+        help="自检：.env 配置文件定位（完整路径+存在状态）、凭证池号数/在线有效性、"
+             "大模型网关连通性、各转写级可用性（只调免费接口，不产生费用）",
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="DEBUG 级日志")
     return parser
@@ -882,16 +887,49 @@ def _gateway_level_state(name: str, gateway: dict[str, Any]) -> tuple[str, str]:
     return "可用", f"网关应答正常：{gateway['base']}（{gateway['reason']}）"
 
 
+def _print_env_location() -> None:
+    """打印仓根 .env 的完整绝对路径与存在状态（只报路径，绝不读取/打印内容）。
+
+    新用户「只配网关」时最先卡住的就是「.env 到底在哪」：路径与凭证池同用
+    REPO_ROOT（包定位，不依赖运行目录），缺 key 与已配 key 两种情况都打印；
+    文件不存在时顺手给出三终端的复制模板命令。
+    """
+    env_file = DEFAULT_ENV_FILE
+    exists = env_file.is_file()
+    _print(f"配置文件 .env：{env_file}（{'存在' if exists else '不存在'}）")
+    if exists:
+        _print(
+            "提示：用编辑器打开这个文件，填 NEWAPI_KEY / NEWAPI_BASE"
+            "（逐项说明见 SETUP.md；工具只看路径与文件在不在，"
+            "不读取、不打印里面填的值）"
+        )
+        return
+    _print(
+        "提示：.env 还没创建，先复制模板"
+        "（在仓库根目录——就是上面这个路径所在的文件夹——执行）："
+    )
+    _print("  - Git Bash / macOS / Linux：cp .env.example .env")
+    _print("  - Windows PowerShell：Copy-Item .env.example .env")
+    _print("  - Windows CMD：copy .env.example .env")
+    _print(
+        "提示：复制后用编辑器打开 .env，填 NEWAPI_KEY / NEWAPI_BASE"
+        "（逐项说明见 SETUP.md）"
+    )
+
+
 async def check_credentials(args: argparse.Namespace) -> int:
-    """--check 自检：凭证池号数/有效性 + 网关连通性 + 各转写级可用性。
+    """--check 自检：.env 定位 + 凭证池号数/有效性 + 网关连通性 + 各转写级可用性。
 
     只调免费接口——B 站 nav（验号）与大模型网关一个 GET（探地址），不发任何
-    付费转写调用。探测目标永远是「用户自己的网关」：只有 2xx 成功应答才算可用；
-    不可达、key 被拒（401/403）、服务异常（5xx）一律红灯，并把实际使用的地址
-    打出来供用户定位。
+    付费转写调用。输出最前面先打印仓根 ``.env`` 的完整绝对路径与存在状态
+    （新用户配网关的第一步就是找到并编辑这个文件；只报路径，不读取文件内容）。
+    探测目标永远是「用户自己的网关」：只有 2xx 成功应答才算可用；不可达、
+    key 被拒（401/403）、服务异常（5xx）一律红灯，并把实际使用的地址打出来
+    供用户定位。
     """
     cookie_path, farm = _load_farm(args.cookie_file)
     _print("=== B站逐字稿自检 ===")
+    _print_env_location()
     _print(f"凭证池文件：{cookie_path}（{'存在' if cookie_path.is_file() else '不存在'}）")
 
     status = farm.status()
