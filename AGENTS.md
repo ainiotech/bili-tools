@@ -10,7 +10,7 @@ bili-tools 是一个**独立的 B 站 skill 合集**（公开仓库 `github.com/
 
 ```
 bili-tools/
-├── skills/            # skill 真源（当前成员：bilibili 主入口 / bili-search / bili-download / bili-transcript）
+├── skills/            # skill 真源（当前成员：bili-tools 主入口 / bili-search / bili-download / bili-transcript）
 ├── skills-parked/     # 已开发但未启用的成员草稿，上架须项目主人明确许可
 ├── src/bili_tools/    # 引擎包（纯本地自包含）：bili_api / config / credit_farm / parser / search / download / transcript
 ├── tests/             # 测试 251 项（全 mock，零网络零付费）
@@ -23,7 +23,7 @@ bili-tools/
 ## 当前状态（接手必读）
 
 - 引擎已重建完成：仓内 Python 包 `src/bili_tools`，**纯本地自包含**——新用户扫码把自己的 B 站号入本地凭证池（仓库根目录 `.data/bili_cookies.json`），不绑任何服务器。
-- skill 成员 = `bilibili` 主入口 + `bili-search` + `bili-download` + `bili-transcript` 四篇，说明书命令已落到真实 CLI（`python -m bili_tools.*`）；配置与新手引导见主入口 skill、`README.md` 与 `docs/SETUP.md`。
+- skill 成员 = `bili-tools` 主入口 + `bili-search` + `bili-download` + `bili-transcript` 四篇，说明书命令已落到真实 CLI（`python -m bili_tools.*`）；配置与新手引导见主入口 skill、`README.md` 与 `docs/SETUP.md`。
 - 测试 251 项（`tests/`，全 mock、零网络零付费）。
 - 参考实现材料保留在项目维护者的本地（`archive/`，不进公开仓）：一套完整可用的转写链装配/凭证轮询/自检/成本闸门逻辑，可移植不可引用。
 

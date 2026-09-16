@@ -1,11 +1,11 @@
 ---
-name: bilibili
+name: bili-tools
 description: bili-tools（B站工具箱）的总入口。工具箱成员有三个：bili-search（关键词搜 B 站视频）、bili-download（下载视频/音频到本地）、bili-transcript（转写逐字稿）；本 skill 负责安装配置引导 + 新手教程 + 任务路由。当用户说「B站」「bilibili」「哔哩哔哩」「B站工具箱」，想搜 B 站视频、下载 B 站视频或把 B 站视频转成文字，或第一次安装本工具箱、说不清要用哪项 B 站能力时使用——由本 skill 带用户完成配置检查，判断单能力还是组合，并生成可直接发送的提示词。
 ---
 
-# B站工具箱主入口（bilibili）
+# B站工具箱主入口（bili-tools）
 
-**命名澄清**：这个工具箱叫 **bili-tools（B 站工具箱）**，公开仓库 `https://github.com/ainiotech/bili-tools`。`bilibili` 是工具箱的**总入口**（就是本篇），三个执行成员是 `bili-search`、`bili-download`、`bili-transcript`——「bilibili」和「bili-search」不是两个工具箱，前者是入口和引导，后者是其中的搜索成员。工具箱只围绕一条核心三步流程：
+**命名澄清**：这个工具箱叫 **bili-tools（B 站工具箱）**，公开仓库 `https://github.com/ainiotech/bili-tools`。总入口 skill 与工具箱同名，也叫 **bili-tools**（就是本篇），三个执行成员是 `bili-search`、`bili-download`、`bili-transcript`——「bili-tools」和「bili-search」不是两个工具箱，前者是入口和引导，后者是其中的搜索成员；用户说「B站」「bilibili」「哔哩哔哩」时同样路由到本入口。工具箱只围绕一条核心三步流程：
 
 **搜索（bili-search） → 下载（bili-download） → 转写逐字稿（bili-transcript）**
 
