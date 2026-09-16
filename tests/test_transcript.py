@@ -106,6 +106,7 @@ _ENV_KEYS = (
     "NEWAPI_BASE",
     "GEMINI_ASR_MODEL",
     "LLM_MODEL",
+    "LLM_TIMEOUT",
     "SILICONFLOW_API_KEY",
     "SILICONFLOW_API_KEY_SECONDARY",
     "BILI_COOKIE",
@@ -718,6 +719,63 @@ def test_llm_request_error_carries_gateway_and_model() -> None:
     assert "test-model" in message
 
 
+def test_llm_timeout_env_var_read_as_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LLM_TIMEOUT 环境变量读取：合法正值成为 client 默认超时。"""
+    from bili_tools.transcript.parts import llm_client
+
+    monkeypatch.setenv("LLM_TIMEOUT", "120")
+    client = llm_client.LLMClient(api_key="fake-key")
+    assert client._timeout == 120.0  # noqa: SLF001
+
+    # 环境变量生效后，延迟分流的 per-request 超时取 min(新默认, 阈值)
+    chained = llm_client.LLMClient(
+        api_key="fake-key",
+        latency_fallback_seconds=30.0,
+        fallback_chain=["backup-model"],
+    )
+    assert chained._effective_timeout() == 30.0  # noqa: SLF001
+
+
+def test_llm_timeout_env_custom_float_and_explicit_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """自定义超时生效：小数与前后空白被容忍；显式传参优先于环境变量。"""
+    from bili_tools.transcript.parts import llm_client
+
+    monkeypatch.setenv("LLM_TIMEOUT", " 90.5 ")
+    client = llm_client.LLMClient(api_key="fake-key")
+    assert client._timeout == 90.5  # noqa: SLF001
+
+    monkeypatch.setenv("LLM_TIMEOUT", "120")
+    client = llm_client.LLMClient(api_key="fake-key", timeout=10.0)
+    assert client._timeout == 10.0  # noqa: SLF001
+
+
+def test_llm_timeout_env_invalid_falls_back_to_default(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """LLM_TIMEOUT 未设置/空/非数字/非正数一律回退默认 60.0（非法值记警告）。"""
+    import logging
+
+    from bili_tools.transcript.parts import llm_client
+
+    monkeypatch.delenv("LLM_TIMEOUT", raising=False)
+    client = llm_client.LLMClient(api_key="fake-key")
+    assert client._timeout == 60.0  # noqa: SLF001
+
+    with caplog.at_level(logging.WARNING, logger="llm_client"):
+        for raw in ("", "   ", "abc", "0", "-3"):
+            monkeypatch.setenv("LLM_TIMEOUT", raw)
+            client = llm_client.LLMClient(api_key="fake-key")
+            assert client._timeout == 60.0, f"LLM_TIMEOUT={raw!r} 应回退默认值"
+    # 非数字与非正数要给警告；空串按未配置处理，不要求警告
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("LLM_TIMEOUT" in message for message in messages)
+
+
 # ---------------------------------------------------------------------------
 # parts：硅基质检、纠错 fail-safe、时间轴规范化
 # ---------------------------------------------------------------------------
@@ -925,6 +983,23 @@ def test_paid_exits_assembled_when_keys_present(
         import shutil
 
         shutil.rmtree(components["audio_output_dir"], ignore_errors=True)
+
+
+def test_build_llm_callable_honours_llm_timeout_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """装配处不传 timeout：LLM_TIMEOUT 经 os.environ 成为 client 默认超时。
+
+    走真实装配路径（真 LLMClient，仅构造不调用，零网络）：返回的
+    ``client.chat_completion`` 绑定方法借 ``__self__`` 拿到实例断言。
+    """
+    monkeypatch.setenv("NEWAPI_KEY", FAKE_NEWAPI_KEY)
+    monkeypatch.setenv("LLM_TIMEOUT", "120")
+    _patch_cli_deps(monkeypatch)
+
+    llm = cli._build_llm_callable()
+    assert llm is not None
+    assert llm.__self__._timeout == 120.0  # noqa: SLF001
 
 
 def test_check_levels_reports_missing_keys() -> None:

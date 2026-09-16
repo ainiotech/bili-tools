@@ -16,6 +16,9 @@
 支持 ``reasoning_effort`` 逐调用参数（构造默认 + 调用覆盖）和上下文分流
 （``max_context_tokens`` + ``fallback_model``）。
 
+默认请求超时支持环境变量 ``LLM_TIMEOUT``（秒，浮点数）：构造时未显式传
+``timeout`` 则读该变量，未设置或值非法（非数字、非正数）回退 60.0 秒。
+
 支持延迟分流链（``latency_fallback_seconds`` + ``fallback_chain``）：单次
 请求超时后按链切换备用模型，每模型独立重试预算，链走尽才抛超时错误。
 上下文分流先判定起始模型，延迟分流链追加备用模型，两者独立可叠加。
@@ -45,6 +48,7 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # 默认模型名：纠错用通用小模型，可在调用侧用环境变量 LLM_MODEL 覆盖
 # （经 NewAPI 等自建网关调用时，改成网关支持的模型名）。
 DEFAULT_MODEL = "gpt-4o-mini"
+# 默认请求超时秒数：环境变量 LLM_TIMEOUT 未设置或非法时的回退值
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_MAX_TOKENS = 16384
@@ -68,6 +72,35 @@ KIND_TRUNCATED = "truncated"
 KIND_TOOL_CALLS = "tool_calls"
 KIND_HTTP = "http"
 KIND_TIMEOUT = "timeout"
+
+
+def _resolve_default_timeout() -> float:
+    """解析环境变量 ``LLM_TIMEOUT`` 作为默认请求超时秒数。
+
+    规则：未设置 / 空串视为未配置，静默回退 ``DEFAULT_TIMEOUT``（60.0）；
+    非数字或非正数视为非法，记 warning 后同样回退；合法正值按浮点数返回
+    （如 ``LLM_TIMEOUT=120`` 即 120 秒）。
+    """
+    raw = os.environ.get("LLM_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "环境变量 LLM_TIMEOUT=%r 不是合法数字，回退默认超时 %.0fs",
+            raw,
+            DEFAULT_TIMEOUT,
+        )
+        return DEFAULT_TIMEOUT
+    if value <= 0:
+        logger.warning(
+            "环境变量 LLM_TIMEOUT=%r 不是正数，回退默认超时 %.0fs",
+            raw,
+            DEFAULT_TIMEOUT,
+        )
+        return DEFAULT_TIMEOUT
+    return value
 
 
 class LLMError(Exception):
@@ -104,7 +137,8 @@ class LLMClient:
         api_key: API Key。为 ``None`` 时从环境变量 ``OPENAI_API_KEY`` 读取。
         base_url: API 基址，默认 ``https://api.openai.com/v1``。
         model: 模型名，默认 ``gpt-4o-mini``（调用侧可用 LLM_MODEL 覆盖）。
-        timeout: 请求超时秒数。
+        timeout: 请求超时秒数。为 ``None``（默认）时读环境变量
+            ``LLM_TIMEOUT``（未设置或非法回退 60.0）；显式传值优先于环境变量。
         max_retries: 首次请求失败后最多重试次数（默认 3，即最多 4 次请求）。
             仅用于防线⑤（429 / 5xx / 超时），不影响防线①②③④的独立预算。
             延迟分流链启用时，每个模型独立享有此预算。
@@ -132,7 +166,7 @@ class LLMClient:
         *,
         base_url: str = DEFAULT_BASE_URL,
         model: str = DEFAULT_MODEL,
-        timeout: float = DEFAULT_TIMEOUT,
+        timeout: float | None = None,
         max_retries: int = DEFAULT_MAX_RETRIES,
         default_max_tokens: int = DEFAULT_MAX_TOKENS,
         client: httpx.AsyncClient | None = None,
@@ -154,6 +188,8 @@ class LLMClient:
         self._api_key = resolved_key
         self._base_url = base_url.rstrip("/")
         self._model = model
+        if timeout is None:
+            timeout = _resolve_default_timeout()
         self._timeout = timeout
         self._max_retries = max(0, max_retries)
         self._default_max_tokens = default_max_tokens
