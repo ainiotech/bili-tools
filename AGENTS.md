@@ -13,7 +13,7 @@ bili-tools/
 ├── skills/            # skill 真源（当前成员：bili-tools 主入口 / bili-search / bili-download / bili-transcript）
 ├── skills-parked/     # 已开发但未启用的成员草稿，上架须项目主人明确许可
 ├── src/bili_tools/    # 引擎包（纯本地自包含）：bili_api / config / credit_farm / parser / search / download / transcript
-├── tests/             # 测试 251 项（全 mock，零网络零付费）
+├── tests/             # 测试 259 项（全 mock，零网络零付费）
 ├── docs/              # SETUP.md（逐项配置引导）
 ├── pyproject.toml     # 包与依赖定义（pip install -e . 即装齐）
 ├── .env.example       # 环境变量模板（复制为仓根 .env 再按需填）
@@ -24,7 +24,7 @@ bili-tools/
 
 - 引擎已重建完成：仓内 Python 包 `src/bili_tools`，**纯本地自包含**——新用户扫码把自己的 B 站号入本地凭证池（仓库根目录 `.data/bili_cookies.json`），不绑任何服务器。
 - skill 成员 = `bili-tools` 主入口 + `bili-search` + `bili-download` + `bili-transcript` 四篇，说明书命令已落到真实 CLI（`python -m bili_tools.*`）；配置与新手引导见主入口 skill、`README.md` 与 `docs/SETUP.md`。
-- 测试 251 项（`tests/`，全 mock、零网络零付费）。
+- 测试 259 项（`tests/`，全 mock、零网络零付费）。
 - 参考实现材料保留在项目维护者的本地（`archive/`，不进公开仓）：一套完整可用的转写链装配/凭证轮询/自检/成本闸门逻辑，可移植不可引用。
 
 ## 产品规矩（项目主人明令，延续执行）
