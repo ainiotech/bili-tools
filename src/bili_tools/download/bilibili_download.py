@@ -21,12 +21,14 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from .downloader import (
+    QUALITY_VIDEO_TIMEOUT,
     AudioDownloadResult,
     DownloadTarget,
     VideoDownloadResult,
     download_audio,
     download_video,
     sanitize_duration,
+    video_format_for_quality,
     video_url,
 )
 
@@ -181,6 +183,7 @@ async def download_to_dir(
     cookie: str = "",
     use_direct_link: bool = True,
     adapter: Any | None = None,
+    quality: int | None = None,
 ) -> AudioDownloadResult | VideoDownloadResult:
     """把 BV 号/URL 下载到目录（命令行入口用）。
 
@@ -192,12 +195,22 @@ async def download_to_dir(
         cookie: 凭证字符串（不打印不落盘）。
         use_direct_link: 是否优先走官方直链（拿不到或失败自动降级 yt-dlp）。
         adapter: 注入适配器（测试用）；None 时按 cookie 惰性创建并在结束时关闭。
+        quality: 整视频清晰度上限（360/480/720/1080）。None 沿用旧行为：360p、
+            只有画面没有声音；指定后下载带声音的 mp4。只对整视频有效。
     """
     url = video_url(video_id)
     target_dir = Path(output_dir)
 
     if not audio_only:
-        return await download_video(url, target_dir, cookie=cookie)
+        if quality is None:
+            return await download_video(url, target_dir, cookie=cookie)
+        return await download_video(
+            url,
+            target_dir,
+            format_selector=video_format_for_quality(quality),
+            cookie=cookie,
+            timeout=QUALITY_VIDEO_TIMEOUT,
+        )
 
     if not use_direct_link:
         return await download_audio(url, target_dir, audio_format=audio_format, cookie=cookie)

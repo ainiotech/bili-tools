@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 from .bilibili_download import download_to_dir
-from .downloader import AudioDownloadResult, VideoDownloadResult
+from .downloader import VIDEO_QUALITIES, AudioDownloadResult, VideoDownloadResult
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--full-video",
         action="store_true",
         help="下载整视频（默认行为，显式指定更清楚）",
+    )
+    parser.add_argument(
+        "--quality",
+        type=int,
+        choices=VIDEO_QUALITIES,
+        default=None,
+        help=(
+            "整视频清晰度上限（360/480/720/1080）；指定后下载带声音的 mp4，画面优先 H.264。"
+            "不指定时沿用旧行为：360p、只有画面没有声音（供截帧用）"
+        ),
     )
     parser.add_argument(
         "--audio-format",
@@ -141,6 +151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 audio_format=args.audio_format,
                 cookie=cookie,
                 use_direct_link=not args.no_direct_link,
+                quality=None if audio_only else args.quality,
             )
         )
     except ImportError as exc:

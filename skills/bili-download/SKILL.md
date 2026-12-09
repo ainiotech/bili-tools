@@ -1,6 +1,6 @@
 ---
 name: bili-download
-description: bili-tools（B站工具箱）成员之一。把 B 站（bilibili）视频下载到本地文件：默认下载整个视频（画面+声音），加参数只抽音频（体积小，适合做播客素材）。当用户说「下载这个 B 站视频」「把这条链接存到本地」「下载 BV 号视频」「只要这个视频的音频/声音」「B站视频下载」「bilibili download」，想要的是视频或音频文件本身（而不是逐字稿文字）时使用。注意：要的是文字稿不要用本 skill——直接走 bili-transcript，它自己会取音频，不需要先下载。
+description: bili-tools（B站工具箱）成员之一。把 B 站（bilibili）视频下载到本地文件：默认下载整个视频（加 --quality 得到画面+声音的 mp4，不加是 360p 只有画面），加参数只抽音频（体积小，适合做播客素材）。当用户说「下载这个 B 站视频」「把这条链接存到本地」「下载 BV 号视频」「只要这个视频的音频/声音」「B站视频下载」「bilibili download」，想要的是视频或音频文件本身（而不是逐字稿文字）时使用。注意：要的是文字稿不要用本 skill——直接走 bili-transcript，它自己会取音频，不需要先下载。
 ---
 
 # B站视频下载（bili-download）
@@ -9,7 +9,7 @@ description: bili-tools（B站工具箱）成员之一。把 B 站（bilibili）
 
 单一职责：把一个 B 站视频（BV 号或视频页链接）下载到本地。
 
-- **默认下整个视频**（画面+声音合成好的 mp4）；
+- **默认下整个视频**：加 `--quality 720`（可选 360/480/720/1080）得到画面+声音合成好的 mp4，画面优先 H.264；**不加 `--quality` 时是 360p、只有画面没有声音**（体积小，适合截帧）；
 - 加 `--audio-only` 只抽音频（默认转成 m4a，体积小得多）；
 - 全部在用户自己的电脑上执行，没有服务器。
 
@@ -29,6 +29,9 @@ description: bili-tools（B站工具箱）成员之一。把 B 站（bilibili）
 # 下载整个视频（默认行为）到 downloads 目录
 python -m bili_tools.download BV1DEMO0000x -o downloads
 
+# 要能直接播放的视频（有声音）：指定清晰度
+python -m bili_tools.download BV1DEMO0000x --quality 720 -o downloads
+
 # 给的是完整视频页链接也行
 python -m bili_tools.download "https://www.bilibili.com/video/BV1DEMO0000x" -o downloads
 
@@ -43,6 +46,7 @@ python -m bili_tools.download BV1DEMO0000x --audio-only -o downloads
 | `video`（位置参数） | 必填，BV 号或视频页 URL |
 | `--audio-only` | 只下载音频流（体积小；不加则下整视频） |
 | `--full-video` | 下载整视频（默认就是这个行为，显式写出来更清楚，与 `--audio-only` 二选一） |
+| `--quality N` | 整视频清晰度上限，可选 360/480/720/1080。指定后下载带声音的 mp4（画面优先 H.264）；不指定时沿用旧行为：360p、只有画面没有声音。加了 `--audio-only` 时不起作用 |
 | `--audio-format FMT` | 音频目标格式，默认 `m4a`（与原始流格式一致时跳过转码） |
 | `-o/--output DIR` | 输出目录，默认当前目录 |
 | `--credentials-file PATH` | 本地凭证池文件路径。不指定该参数时按 进程环境变量 `BILI_CREDENTIALS_FILE` > 运行目录 `.data/bili_cookies.json`（存在即用）> 仓根 `.data/bili_cookies.json` 依次取池；本命令不读 `.env`，环境变量只认终端导出的进程值 |

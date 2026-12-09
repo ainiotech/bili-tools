@@ -67,6 +67,29 @@ DEFAULT_VIDEO_TIMEOUT = 180.0
 # yt-dlp 视频格式选择器：360p -> 最差 mp4 -> 最差（真测 30016 可用）
 DEFAULT_VIDEO_FORMAT = "30016/worst[ext=mp4]/worst"
 
+# 指定清晰度时允许的档位（视频高度上限）
+VIDEO_QUALITIES = (360, 480, 720, 1080)
+# 指定清晰度时的下载超时：带声音的高清流比 360p 画面流大得多
+QUALITY_VIDEO_TIMEOUT = 1800.0
+
+
+def video_format_for_quality(quality: int | None) -> str:
+    """按清晰度上限给出 yt-dlp 格式选择器。
+
+    ``None`` 沿用旧行为（360p、只有画面没有声音，供截帧用）。
+    指定档位时取「不超过该高度的画面 + 最好的声音」合成一个文件，画面优先
+    H.264（浏览器都能放）；没有 H.264 就退到任意编码，再退到单文件流。
+    """
+    if quality is None:
+        return DEFAULT_VIDEO_FORMAT
+    if quality not in VIDEO_QUALITIES:
+        raise ValueError(f"不支持的清晰度: {quality}（可选 {VIDEO_QUALITIES}）")
+    return (
+        f"bv*[height<={quality}][vcodec^=avc]+ba"
+        f"/bv*[height<={quality}]+ba"
+        f"/b[height<={quality}]"
+    )
+
 # 音频流 mime 优先级说明：直链交给平台适配器挑选（音频档位由适配器的
 # audio_tier 参数决定），本模块只消费最终直链，不做流选择。
 
@@ -305,6 +328,9 @@ def _run_yt_dlp(
         # 只下当前条目，避免合集/分 P URL 误下整个播放列表
         "noplaylist": True,
     }
+    if "+" in format_selector:
+        # 画面流和声音流分开下再合成：统一出 mp4
+        ydl_opts["merge_output_format"] = "mp4"
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
