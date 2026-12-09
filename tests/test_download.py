@@ -777,3 +777,70 @@ def test_ytdlp_own_stderr_output_goes_to_debug(tmp_path: Path, monkeypatch, capl
     record = caplog.records[-1]
     assert record.levelno == logging.DEBUG  # 原文只落 DEBUG
     assert "ERROR: Unsupported URL" in record.getMessage()
+
+
+# ---------------------------------------------------------------------------
+# 整视频清晰度（--quality）
+# ---------------------------------------------------------------------------
+
+
+def test_video_format_default_keeps_legacy_360p_video_only():
+    assert downloader.video_format_for_quality(None) == downloader.DEFAULT_VIDEO_FORMAT
+
+
+def test_video_format_for_quality_prefers_h264_with_audio():
+    selector = downloader.video_format_for_quality(720)
+
+    first, second, third = selector.split("/")
+    assert first == "bv*[height<=720][vcodec^=avc]+ba"  # 先要 H.264 画面加声音
+    assert second == "bv*[height<=720]+ba"  # 没有 H.264 退到任意编码
+    assert third == "b[height<=720]"  # 再退到单文件流
+
+
+def test_video_format_rejects_unknown_quality():
+    with pytest.raises(ValueError):
+        downloader.video_format_for_quality(999)
+
+
+def test_download_to_dir_quality_merges_to_mp4(tmp_path: Path, monkeypatch):
+    with fake_yt_dlp(monkeypatch, "BV1xx411c7mD.mp4") as captured:
+        result = run(
+            bilibili_download.download_to_dir("BV1xx411c7mD", tmp_path, quality=720)
+        )
+
+    assert result.success is True
+    assert captured["opts"]["format"] == downloader.video_format_for_quality(720)
+    assert captured["opts"]["merge_output_format"] == "mp4"
+
+
+def test_download_to_dir_without_quality_keeps_legacy_format(tmp_path: Path, monkeypatch):
+    with fake_yt_dlp(monkeypatch, "BV1xx411c7mD.mp4") as captured:
+        result = run(bilibili_download.download_to_dir("BV1xx411c7mD", tmp_path))
+
+    assert result.success is True
+    assert captured["opts"]["format"] == downloader.DEFAULT_VIDEO_FORMAT
+    assert "merge_output_format" not in captured["opts"]
+
+
+def test_cli_quality_flag_is_passed_through(tmp_path: Path, monkeypatch):
+    captured: dict[str, Any] = {}
+
+    async def fake_download_to_dir(video, output_dir, **kwargs):
+        captured.update(kwargs)
+        return VideoDownloadResult(
+            success=True, local_path=tmp_path / "BV1xx411c7mD.mp4", file_size_bytes=1
+        )
+
+    monkeypatch.setattr(cli, "download_to_dir", fake_download_to_dir)
+    monkeypatch.setattr(cli, "_acquire_cookie", lambda credentials_file: "")
+
+    assert cli.main(["BV1xx411c7mD", "--quality", "720", "-o", str(tmp_path)]) == 0
+    assert captured["quality"] == 720
+
+    # 只取音频时清晰度不起作用
+    assert cli.main(["BV1xx411c7mD", "--audio-only", "--quality", "720", "-o", str(tmp_path)]) == 0
+    assert captured["quality"] is None
+
+    # 不给就是 None，沿用旧行为
+    assert cli.main(["BV1xx411c7mD", "-o", str(tmp_path)]) == 0
+    assert captured["quality"] is None
